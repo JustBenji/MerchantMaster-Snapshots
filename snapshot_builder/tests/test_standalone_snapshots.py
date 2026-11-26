@@ -384,9 +384,12 @@ class TestBlizzardHistoricalAndUnlistedRetention(unittest.TestCase):
                     )
                 self.assertEqual(db.get_item_latest("Normal-Horde", 13468)["historical"], 0)
 
+            cat_file = tmp_path / "Data_Recipes.lua"
+            cat_file.write_text('\tI(13468, "Black Lotus", 0)\n', encoding="utf-8")
             out_buf = io.StringIO()
             with (
                 mock.patch("sys.stdout", out_buf),
+                mock.patch("snapshot_builder.__main__.DEFAULT_CATALOG_PATH", cat_file),
                 mock.patch(
                     "snapshot_builder.__main__.poll_blizzard",
                     return_value={"status": "not_modified", "reason": "1 house(s) returned 304 Not Modified", "economies": {}},

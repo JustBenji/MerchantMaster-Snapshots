@@ -1832,9 +1832,12 @@ class TestSchedulerAndCLI(unittest.TestCase):
 
             out_buf = io.StringIO()
             err_buf = io.StringIO()
+            cat_file = tmp_path / "Data_Recipes.lua"
+            cat_file.write_text('\tI(13468, "Black Lotus", 0)\n', encoding="utf-8")
             with (
                 mock.patch("sys.stdout", out_buf),
                 mock.patch("sys.stderr", err_buf),
+                mock.patch("snapshot_builder.__main__.DEFAULT_CATALOG_PATH", cat_file),
                 mock.patch.dict(
                     os.environ,
                     {
@@ -1927,11 +1930,14 @@ class TestSchedulerAndCLI(unittest.TestCase):
             db_path = tmp_path / "inc_read.sqlite3"
             out_dir = tmp_path / "MerchantMaster_Snapshots"
             log_file = tmp_path / "inc_sync.log"
+            cat_file = tmp_path / "Data_Recipes.lua"
+            cat_file.write_text('\tI(13468, "Black Lotus", 0)\n', encoding="utf-8")
             out_buf = io.StringIO()
             err_buf = io.StringIO()
             with (
                 mock.patch("sys.stdout", out_buf),
                 mock.patch("sys.stderr", err_buf),
+                mock.patch("snapshot_builder.__main__.DEFAULT_CATALOG_PATH", cat_file),
                 mock.patch(
                     "snapshot_builder.__main__.poll_blizzard",
                     side_effect=http.client.IncompleteRead(b"truncated"),
@@ -2000,9 +2006,12 @@ class TestSchedulerAndCLI(unittest.TestCase):
                 "repeat_every": "0 Hour(s), 15 Minute(s)",
                 "task_to_run": "",
             }
+            cat_file = tmp_path / "Data_Recipes.lua"
+            cat_file.write_text('\tI(13468, "Black Lotus", 0)\n', encoding="utf-8")
             buf = io.StringIO()
             with (
                 mock.patch("sys.stdout", buf),
+                mock.patch("snapshot_builder.__main__.DEFAULT_CATALOG_PATH", cat_file),
                 mock.patch("snapshot_builder.__main__.poll_blizzard", return_value=fake_blizz),
                 mock.patch("snapshot_builder.__main__.task_status", return_value=mock_ts),
                 mock.patch("snapshot_builder.__main__.time.time", return_value=float(snap_ts)),
@@ -2109,6 +2118,8 @@ class TestSchedulerAndCLI(unittest.TestCase):
             t1 = 1795292609
             t2 = t1 + 3600
 
+            cat_file = tmp_path / "Data_Recipes.lua"
+            cat_file.write_text('\tI(13468, "Black Lotus", 0)\n', encoding="utf-8")
             cli_args = [
                 "sync",
                 "--db",
@@ -2141,88 +2152,89 @@ class TestSchedulerAndCLI(unittest.TestCase):
                 },
             }
 
-            # Run 1: initial Blizzard ingest + export
-            out1 = io.StringIO()
-            with (
-                mock.patch("sys.stdout", out1),
-                mock.patch("snapshot_builder.__main__.poll_blizzard", return_value=snap_v1),
-                mock.patch("snapshot_builder.__main__.time.time", return_value=float(t1)),
-            ):
-                rc1 = cli_main(cli_args)
-            self.assertEqual(rc1, 0)
+            with mock.patch("snapshot_builder.__main__.DEFAULT_CATALOG_PATH", cat_file):
+                # Run 1: initial Blizzard ingest + export
+                out1 = io.StringIO()
+                with (
+                    mock.patch("sys.stdout", out1),
+                    mock.patch("snapshot_builder.__main__.poll_blizzard", return_value=snap_v1),
+                    mock.patch("snapshot_builder.__main__.time.time", return_value=float(t1)),
+                ):
+                    rc1 = cli_main(cli_args)
+                self.assertEqual(rc1, 0)
 
-            snap_lua = out_dir / "SnapshotData.lua"
-            self.assertTrue(snap_lua.is_file())
-            mtime_after_run1 = snap_lua.stat().st_mtime_ns
+                snap_lua = out_dir / "SnapshotData.lua"
+                self.assertTrue(snap_lua.is_file())
+                mtime_after_run1 = snap_lua.stat().st_mtime_ns
 
-            # Run 2 (no-op): Blizzard returns 304 Not Modified -> rebuild_heatmaps and export skipped
-            out2 = io.StringIO()
-            with (
-                mock.patch("sys.stdout", out2),
-                mock.patch(
-                    "snapshot_builder.__main__.poll_blizzard",
-                    return_value={"status": "not_modified", "reason": "1 house(s) returned 304 Not Modified", "economies": {}},
-                ),
-                mock.patch("snapshot_builder.__main__.time.time", return_value=float(t1 + 900)),
-                mock.patch.object(SnapshotDB, "rebuild_heatmaps") as spy_rebuild,
-                mock.patch("snapshot_builder.__main__.export_snapshot_lua") as spy_export,
-            ):
-                rc2 = cli_main(cli_args)
-            self.assertEqual(rc2, 0)
-            spy_rebuild.assert_not_called()
-            spy_export.assert_not_called()
-            self.assertEqual(snap_lua.stat().st_mtime_ns, mtime_after_run1)
-            self.assertIn("[export] skipped", out2.getvalue())
+                # Run 2 (no-op): Blizzard returns 304 Not Modified -> rebuild_heatmaps and export skipped
+                out2 = io.StringIO()
+                with (
+                    mock.patch("sys.stdout", out2),
+                    mock.patch(
+                        "snapshot_builder.__main__.poll_blizzard",
+                        return_value={"status": "not_modified", "reason": "1 house(s) returned 304 Not Modified", "economies": {}},
+                    ),
+                    mock.patch("snapshot_builder.__main__.time.time", return_value=float(t1 + 900)),
+                    mock.patch.object(SnapshotDB, "rebuild_heatmaps") as spy_rebuild,
+                    mock.patch("snapshot_builder.__main__.export_snapshot_lua") as spy_export,
+                ):
+                    rc2 = cli_main(cli_args)
+                self.assertEqual(rc2, 0)
+                spy_rebuild.assert_not_called()
+                spy_export.assert_not_called()
+                self.assertEqual(snap_lua.stat().st_mtime_ns, mtime_after_run1)
+                self.assertIn("[export] skipped", out2.getvalue())
 
-            # Run 3: new Blizzard snapshot -> rebuilds & re-exports
-            time.sleep(0.02)
-            snap_v2 = {
-                "status": "ok",
-                "reason": "",
-                "economies": {
-                    "Normal-Horde": {
-                        "snapshot_ts": t2,
-                        "source": "blizzard",
-                        "items": [
-                            {
-                                "item_id": 13468,
-                                "min_buyout": 90000,
-                                "market_value": 91000,
-                                "qty": 50,
-                                "num_auctions": 12,
-                                "depth_tiers": [(90000, 50)],
-                            }
-                        ],
-                        "lots": [(2, 13468, 90000, 50, "LONG")],
-                    }
-                },
-            }
-            out3 = io.StringIO()
-            with (
-                mock.patch("sys.stdout", out3),
-                mock.patch("snapshot_builder.__main__.poll_blizzard", return_value=snap_v2),
-                mock.patch("snapshot_builder.__main__.time.time", return_value=float(t2)),
-            ):
-                rc3 = cli_main(cli_args)
-            self.assertEqual(rc3, 0)
-            self.assertIn("[heatmap] Normal-Horde:", out3.getvalue())
-            self.assertIn("[export] ", out3.getvalue())
-            self.assertNotEqual(snap_lua.stat().st_mtime_ns, mtime_after_run1)
+                # Run 3: new Blizzard snapshot -> rebuilds & re-exports
+                time.sleep(0.02)
+                snap_v2 = {
+                    "status": "ok",
+                    "reason": "",
+                    "economies": {
+                        "Normal-Horde": {
+                            "snapshot_ts": t2,
+                            "source": "blizzard",
+                            "items": [
+                                {
+                                    "item_id": 13468,
+                                    "min_buyout": 90000,
+                                    "market_value": 91000,
+                                    "qty": 50,
+                                    "num_auctions": 12,
+                                    "depth_tiers": [(90000, 50)],
+                                }
+                            ],
+                            "lots": [(2, 13468, 90000, 50, "LONG")],
+                        }
+                    },
+                }
+                out3 = io.StringIO()
+                with (
+                    mock.patch("sys.stdout", out3),
+                    mock.patch("snapshot_builder.__main__.poll_blizzard", return_value=snap_v2),
+                    mock.patch("snapshot_builder.__main__.time.time", return_value=float(t2)),
+                ):
+                    rc3 = cli_main(cli_args)
+                self.assertEqual(rc3, 0)
+                self.assertIn("[heatmap] Normal-Horde:", out3.getvalue())
+                self.assertIn("[export] ", out3.getvalue())
+                self.assertNotEqual(snap_lua.stat().st_mtime_ns, mtime_after_run1)
 
-            # Run 4: delete SnapshotData.lua with HTTP 304 -> export still regenerates missing file
-            snap_lua.unlink()
-            out4 = io.StringIO()
-            with (
-                mock.patch("sys.stdout", out4),
-                mock.patch(
-                    "snapshot_builder.__main__.poll_blizzard",
-                    return_value={"status": "not_modified", "reason": "1 house(s) returned 304 Not Modified", "economies": {}},
-                ),
-                mock.patch("snapshot_builder.__main__.time.time", return_value=float(t2 + 900)),
-            ):
-                rc4 = cli_main(cli_args)
-            self.assertEqual(rc4, 0)
-            self.assertTrue(snap_lua.is_file())
+                # Run 4: delete SnapshotData.lua with HTTP 304 -> export still regenerates missing file
+                snap_lua.unlink()
+                out4 = io.StringIO()
+                with (
+                    mock.patch("sys.stdout", out4),
+                    mock.patch(
+                        "snapshot_builder.__main__.poll_blizzard",
+                        return_value={"status": "not_modified", "reason": "1 house(s) returned 304 Not Modified", "economies": {}},
+                    ),
+                    mock.patch("snapshot_builder.__main__.time.time", return_value=float(t2 + 900)),
+                ):
+                    rc4 = cli_main(cli_args)
+                self.assertEqual(rc4, 0)
+                self.assertTrue(snap_lua.is_file())
 
     def test_single_pass_heatmap_parity_and_scaling_indexes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
