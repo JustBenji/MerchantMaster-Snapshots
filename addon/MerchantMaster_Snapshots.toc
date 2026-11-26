@@ -1,0 +1,11 @@
+## Interface: 16001
+## Title: MerchantMaster Snapshots
+## Notes: Local hourly AH snapshots and 7x24 heatmap data for MerchantMaster
+## Author: JustBenji
+## Version: 1.0.0
+## Dependencies: MerchantMaster
+## Group: MerchantMaster
+## LoadOnDemand: 1
+
+MerchantMaster_Snapshots.lua
+SnapshotData.lua

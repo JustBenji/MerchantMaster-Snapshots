@@ -1,0 +1,30 @@
+Copyright (c) 2026 JustBenji. All Rights Reserved.
+
+PROPRIETARY SOURCE-AVAILABLE LICENSE
+
+Permission is granted to any World of Warcraft player to download, inspect, and
+execute unmodified copies of MerchantMaster-Snapshots (including its plain-text
+Python source files and generated companion Lua files) strictly for personal,
+non-commercial gameplay use alongside MerchantMaster within World of Warcraft.
+
+All source code distributed in this repository is provided in un-obfuscated,
+human-readable plain text and may be read and verified by end users. This tool
+is free to download and use; no fee, paywall, donation gate, or subscription
+may be charged for access or distribution.
+
+All other rights are strictly reserved by the copyright holder (JustBenji).
+Without prior written permission from the copyright holder, you may NOT:
+- Redistribute, re-upload, mirror, or publish copies or modified builds of
+  MerchantMaster-Snapshots (in whole or in part) on any package registry,
+  website, archive, or repository, including public forks that distribute
+  releases or assets.
+- Sell, sublicense, bundle commercially, or distribute derivative works based on
+  MerchantMaster-Snapshots source code.
+
+DISCLAIMER OF WARRANTY
+
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHOR OR COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY
+ARISING FROM THE USE OF THIS SOFTWARE.

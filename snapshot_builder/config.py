@@ -1,0 +1,717 @@
+"""Configuration, path defaults, and Base32 helpers for Snapshot Builder."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import tzinfo
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import sys
+from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
+
+BASE32_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUV"
+_BASE32_MAP = {ch: idx for idx, ch in enumerate(BASE32_ALPHABET)}
+_TWO_POW_30 = 1 << 30
+# Precomputed 10-bit (0..1023, 2 Base32 digits) lookup tables for encode_base32.
+# _B32_LUT2 pads to 2 chars for intermediate/trailing chunks; _B32_LUT1 trims leading '0'.
+_B32_LUT2 = tuple(
+    BASE32_ALPHABET[i >> 5] + BASE32_ALPHABET[i & 31] for i in range(1024)
+)
+_B32_LUT1 = tuple(
+    BASE32_ALPHABET[i] if i < 32 else _B32_LUT2[i] for i in range(1024)
+)
+
+RETENTION_DAYS = 30
+MAX_EXPORT_BYTES = 8 * 1024 * 1024
+LATEST_CHUNK_SIZE = 400
+HEAT24_CHUNK_SIZE = 300
+HEAT7X24_CHUNK_SIZE = 300
+
+DEFAULT_BLIZZARD_REGION = "eu"
+TASK_NAME = "MerchantMaster-SnapshotSync"
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+_WOW_UNINSTALL_REG_PATHS: Tuple[Tuple[str, str, str], ...] = (
+    ("HKLM", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\World of Warcraft", "InstallLocation"),
+    ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\World of Warcraft", "InstallLocation"),
+    ("HKCU", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\World of Warcraft", "InstallLocation"),
+    ("HKLM", r"SOFTWARE\WOW6432Node\Blizzard Entertainment\World of Warcraft", "InstallPath"),
+)
+_WOW_COMMON_SUBDIRS: Tuple[Path, ...] = (
+    Path("Program Files (x86)") / "World of Warcraft",
+    Path("Program Files") / "World of Warcraft",
+    Path("Games") / "World of Warcraft",
+    Path("Games") / "Blizzard" / "World of Warcraft",
+    Path("Blizzard") / "World of Warcraft",
+    Path("World of Warcraft"),
+)
+
+_CATALOG_ITEM_RE = re.compile(r"^\s*I\((\d+),", re.MULTILINE)
+
+HouseKey = Union[int, Tuple[int, int]]
+
+
+def default_db_path() -> Path:
+    """Resolve the default SQLite database path (outside AddOns/git)."""
+    env_override = os.environ.get("MERCHANTMASTER_SNAPSHOT_DB", "").strip()
+    if env_override:
+        return Path(env_override)
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    base = Path(local_app_data) if local_app_data else Path.home()
+    return base / "MerchantMaster" / "snapshots.sqlite3"
+
+
+def default_house_map_path() -> Path:
+    """Resolve the default non-secret Blizzard house map JSON path."""
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    base = Path(local_app_data) if local_app_data else Path.home()
+    return base / "MerchantMaster" / "house_map.json"
+
+
+def default_compare_house_map_path() -> Path:
+    """Resolve the default non-secret latest-only compare house map JSON path."""
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    base = Path(local_app_data) if local_app_data else Path.home()
+    return base / "MerchantMaster" / "compare_houses.json"
+
+
+def encode_base32(value: int) -> str:
+    """Encode a non-negative integer in compact Base32 (0-9A-V).
+
+    Uses a 10-bit (0..1023) precomputed lookup table shifting 10 bits per step.
+    Values > 2^30 - 1 encode naturally into >6 Base32 digits so Lua's 6-char
+    split decoder (lo + hi * 2^30) reconstructs the exact integer.
+    """
+    n = value if type(value) is int else int(value)
+    if n <= 0:
+        return "0"
+    if n < 1024:
+        return _B32_LUT1[n]
+    if n < 1048576:
+        return _B32_LUT1[n >> 10] + _B32_LUT2[n & 1023]
+    if n < _TWO_POW_30:
+        return (
+            _B32_LUT1[n >> 20]
+            + _B32_LUT2[(n >> 10) & 1023]
+            + _B32_LUT2[n & 1023]
+        )
+    lut2 = _B32_LUT2
+    chunks = []
+    append = chunks.append
+    while n >= 1024:
+        append(lut2[n & 1023])
+        n >>= 10
+    append(_B32_LUT1[n])
+    chunks.reverse()
+    return "".join(chunks)
+
+
+def decode_base32(text: str) -> int:
+    """Decode a compact Base32 string (0-9A-V) using 6-char split math."""
+    if not text:
+        return 0
+    s = text.strip().upper()
+    if not s:
+        return 0
+    for ch in s:
+        if ch not in _BASE32_MAP:
+            raise ValueError(f"Invalid Base32 character {ch!r} in {text!r}")
+    if len(s) > 6:
+        lower = int(s[-6:], 32)
+        upper = int(s[:-6], 32)
+        return lower + upper * _TWO_POW_30
+    return int(s, 32)
+
+
+def load_catalog_ids(
+    catalog_path: Optional[Path] = None,
+    strict: bool = False,
+) -> Set[int]:
+    """Extract catalog item IDs from MerchantMaster Data_Recipes.lua."""
+    path = (
+        Path(catalog_path)
+        if catalog_path is not None
+        else resolve_default_catalog_path()
+    )
+    if not path.is_file():
+        logging.warning("Catalog file not found: %s", path)
+        if strict:
+            raise FileNotFoundError(f"Catalog file not found: {path}")
+        return set()
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return {int(m.group(1)) for m in _CATALOG_ITEM_RE.finditer(text)}
+
+
+_ALLOWED_WINREG_ENV_KEYS = frozenset(
+    {"BLIZZARD_CLIENT_ID", "BLIZZARD_CLIENT_SECRET"}
+)
+
+
+def _read_windows_user_env(name: str) -> str:
+    """Read-only lookup of a single Blizzard env var from HKCU\\Environment."""
+    if sys.platform != "win32" or name not in _ALLOWED_WINREG_ENV_KEYS:
+        return ""
+    try:
+        import winreg
+    except ImportError:
+        return ""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            val, _ = winreg.QueryValueEx(key, name)
+            return str(val).strip()
+    except OSError:
+        return ""
+
+
+def get_blizzard_credentials() -> Optional[Tuple[str, str]]:
+    """Read Blizzard OAuth credentials from os.environ (or HKCU\\Environment on Windows).
+
+    Credentials are never cached on disk, logged, or printed.
+    """
+    client_id = os.environ.get("BLIZZARD_CLIENT_ID", "").strip()
+    client_secret = os.environ.get("BLIZZARD_CLIENT_SECRET", "").strip()
+    if not client_id:
+        client_id = _read_windows_user_env("BLIZZARD_CLIENT_ID")
+    if not client_secret:
+        client_secret = _read_windows_user_env("BLIZZARD_CLIENT_SECRET")
+    if not client_id or not client_secret:
+        return None
+    return client_id, client_secret
+
+
+def _parse_house_map_dict(parsed: object) -> Dict[HouseKey, str]:
+    if not isinstance(parsed, dict):
+        raise ValueError("BLIZZARD_HOUSE_MAP must be a JSON object")
+    out: Dict[HouseKey, str] = {}
+    for k, econ in parsed.items():
+        if not isinstance(econ, str) or not econ.strip():
+            continue
+        k_str = str(k).strip()
+        if ":" in k_str:
+            rs_s, h_s = k_str.split(":", 1)
+            out[(int(rs_s.strip()), int(h_s.strip()))] = econ.strip()
+        else:
+            out[int(k_str)] = econ.strip()
+    return out
+
+
+def load_blizzard_house_map(
+    raw: Optional[str] = None, default_path: Optional[Path] = None
+) -> Dict[HouseKey, str]:
+    """Load house->economy map from explicit value, BLIZZARD_HOUSE_MAP, or house_map.json.
+
+    Keys may be "<houseId>" (int) or "<rulesetId>:<houseId>" (tuple[int, int]).
+    """
+    if raw is not None:
+        value = raw.strip()
+        if not value:
+            return {}
+    else:
+        value = os.environ.get("BLIZZARD_HOUSE_MAP", "").strip()
+    if value:
+        if value.startswith("{"):
+            parsed = json.loads(value)
+        else:
+            p = Path(value)
+            if not p.is_file():
+                return {}
+            parsed = json.loads(p.read_text(encoding="utf-8"))
+        return _parse_house_map_dict(parsed)
+
+    fallback = Path(default_path) if default_path is not None else default_house_map_path()
+    if not fallback.is_file():
+        return {}
+    parsed = json.loads(fallback.read_text(encoding="utf-8"))
+    return _parse_house_map_dict(parsed)
+
+
+def load_blizzard_compare_house_map(
+    raw: Optional[str] = None, default_path: Optional[Path] = None
+) -> Dict[HouseKey, str]:
+    """Load latest-only compare house map from explicit value, BLIZZARD_COMPARE_HOUSE_MAP, or compare_houses.json."""
+    if raw is not None:
+        value = raw.strip()
+        if not value:
+            return {}
+    else:
+        value = os.environ.get("BLIZZARD_COMPARE_HOUSE_MAP", "").strip()
+    if value:
+        if value.startswith("{"):
+            parsed = json.loads(value)
+        else:
+            p = Path(value)
+            if not p.is_file():
+                return {}
+            parsed = json.loads(p.read_text(encoding="utf-8"))
+        return _parse_house_map_dict(parsed)
+
+    fallback = (
+        Path(default_path)
+        if default_path is not None
+        else default_compare_house_map_path()
+    )
+    if not fallback.is_file():
+        return {}
+    parsed = json.loads(fallback.read_text(encoding="utf-8"))
+    return _parse_house_map_dict(parsed)
+
+
+def save_blizzard_compare_house_map(
+    house_map: Dict[HouseKey, str], path: Optional[Path] = None
+) -> Path:
+    """Persist non-secret latest-only compare house mapping JSON."""
+    target = Path(path) if path is not None else default_compare_house_map_path()
+    data: Dict[str, str] = {}
+    for k, econ in house_map.items():
+        if not isinstance(econ, str) or not econ.strip():
+            continue
+        if isinstance(k, tuple):
+            data[f"{int(k[0])}:{int(k[1])}"] = econ.strip()
+        else:
+            data[str(int(k))] = econ.strip()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(data, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return target
+
+
+def save_blizzard_house_map_entry(
+    ruleset_id: int,
+    house_id: int,
+    economy_key: str,
+    path: Optional[Path] = None,
+) -> Path:
+    """Persist a single non-secret '<rulesetId>:<houseId>': '<economy>' entry to JSON."""
+    rid = int(ruleset_id)
+    hid = int(house_id)
+    econ = economy_key.strip()
+    if rid <= 0 or hid <= 0:
+        raise ValueError("ruleset_id and house_id must be positive integers")
+    if not econ:
+        raise ValueError("economy_key must be non-empty")
+
+    target = Path(path) if path is not None else default_house_map_path()
+    data: Dict[str, str] = {}
+    if target.is_file():
+        existing = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(existing, dict):
+            for k, v in existing.items():
+                if isinstance(v, str) and v.strip():
+                    data[str(k).strip()] = v.strip()
+
+    data[f"{rid}:{hid}"] = econ
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(data, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return target
+
+
+_SECRET_CFG_KEY_RE = re.compile(
+    r"(secret|client_id|client_secret|token|password|auth)", re.IGNORECASE
+)
+
+FOREVER_HOUSE_PRESETS: Tuple[Tuple[str, int, int], ...] = (
+    ("Normal-Horde", 2, 114),
+    ("Normal-Alliance", 2, 111),
+    ("Normal-Blackwater", 2, 117),
+    ("PvP-Horde", 1, 113),
+    ("PvP-Alliance", 1, 110),
+    ("PvP-Blackwater", 1, 116),
+    ("RP-Horde", 3, 120),
+    ("RP-Alliance", 3, 119),
+    ("RP-Blackwater", 3, 121),
+    ("RPPvP-Horde", 15, 124),
+    ("RPPvP-Alliance", 15, 123),
+    ("RPPvP-Blackwater", 15, 125),
+)
+FOREVER_HOUSE_PRESET_MAP: Dict[str, Tuple[int, int]] = {
+    name: (rid, hid) for name, rid, hid in FOREVER_HOUSE_PRESETS
+}
+FOREVER_HOUSE_PRESET_LOWER: Dict[str, Tuple[str, int, int]] = {
+    name.lower(): (name, rid, hid) for name, rid, hid in FOREVER_HOUSE_PRESETS
+}
+
+_ALLOWED_RUNNER_CONFIG_KEYS = frozenset(
+    {
+        "region",
+        "retention_days",
+        "max_export_bytes",
+        "db_path",
+        "out_dir",
+        "addons_dir",
+        "catalog_path",
+        "interval_minutes",
+        "source",
+    }
+)
+
+
+def default_runner_config_path() -> Path:
+    """Resolve the default non-secret runner configuration JSON path."""
+    env_override = os.environ.get("MERCHANTMASTER_RUNNER_CONFIG", "").strip()
+    if env_override:
+        return Path(env_override)
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    base = Path(local_app_data) if local_app_data else Path.home()
+    return base / "MerchantMaster" / "runner_config.json"
+
+
+def _sanitize_runner_config(raw: object) -> Dict[str, object]:
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, object] = {}
+    for k, v in raw.items():
+        ks = str(k).strip()
+        if _SECRET_CFG_KEY_RE.search(ks) or ks not in _ALLOWED_RUNNER_CONFIG_KEYS:
+            continue
+        if v is None:
+            continue
+        if ks == "region":
+            s = str(v).strip().lower()
+            if s in ("eu", "us", "kr", "tw"):
+                out[ks] = s
+        elif ks == "source":
+            s = str(v).strip().lower()
+            if s:
+                out[ks] = "blizzard"
+        elif ks == "retention_days":
+            n = int(v)
+            if 1 <= n <= 3650:
+                out[ks] = n
+        elif ks == "max_export_bytes":
+            n = int(v)
+            if 262144 <= n <= 64 * 1024 * 1024:
+                out[ks] = n
+        elif ks == "interval_minutes":
+            n = int(v)
+            if 1 <= n <= 1439:
+                out[ks] = n
+        elif ks in ("db_path", "out_dir", "addons_dir", "catalog_path"):
+            s = str(v).strip()
+            if s:
+                out[ks] = s
+    return out
+
+
+def load_runner_config(path: Optional[Path] = None) -> Dict[str, object]:
+    """Load non-secret runner settings from runner_config.json (if present)."""
+    target = Path(path) if path is not None else default_runner_config_path()
+    if not target.is_file():
+        return {}
+    try:
+        parsed = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return _sanitize_runner_config(parsed)
+
+
+def save_runner_config(
+    cfg_dict: Dict[str, object], path: Optional[Path] = None
+) -> Path:
+    """Atomically persist non-secret runner settings to runner_config.json."""
+    target = Path(path) if path is not None else default_runner_config_path()
+    clean = _sanitize_runner_config(cfg_dict)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    payload = json.dumps(clean, indent=2, sort_keys=True) + "\n"
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(payload.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def has_blizzard_credentials() -> Dict[str, bool]:
+    """Return boolean existence flags for Blizzard OAuth credentials without values."""
+    cid = bool(os.environ.get("BLIZZARD_CLIENT_ID", "").strip())
+    if not cid:
+        cid = bool(_read_windows_user_env("BLIZZARD_CLIENT_ID"))
+    csec = bool(os.environ.get("BLIZZARD_CLIENT_SECRET", "").strip())
+    if not csec:
+        csec = bool(_read_windows_user_env("BLIZZARD_CLIENT_SECRET"))
+    return {"client_id": cid, "client_secret": csec, "configured": bool(cid and csec)}
+
+
+def set_blizzard_credentials(
+    client_id: Optional[str] = None,
+    client_secret: Optional[str] = None,
+) -> bool:
+    """Persist Blizzard OAuth credentials strictly to HKCU\\Environment (never to files)."""
+    updates: Dict[str, str] = {}
+    if client_id is not None and client_id.strip():
+        updates["BLIZZARD_CLIENT_ID"] = client_id.strip()
+    if client_secret is not None and client_secret.strip():
+        updates["BLIZZARD_CLIENT_SECRET"] = client_secret.strip()
+    if not updates:
+        return False
+    for k, v in updates.items():
+        os.environ[k] = v
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        import winreg
+    except ImportError:
+        return False
+    with winreg.OpenKey(
+        winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE
+    ) as key:
+        for k, v in updates.items():
+            winreg.SetValueEx(key, k, 0, winreg.REG_SZ, v)
+    try:
+        HWND_BROADCAST = 0xFFFF
+        WM_SETTINGCHANGE = 0x001A
+        SMTO_ABORTIFHUNG = 0x0002
+        ctypes.windll.user32.SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            "Environment",
+            SMTO_ABORTIFHUNG,
+            1000,
+            None,
+        )
+    except Exception:
+        pass
+    return True
+
+
+def clear_blizzard_house_map(path: Optional[Path] = None) -> Path:
+    """Clear all saved entries in house_map.json."""
+    target = Path(path) if path is not None else default_house_map_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("{}\n", encoding="utf-8")
+    return target
+
+
+def _default_cfg_value(key: str, fallback: object) -> object:
+    cfg = load_runner_config()
+    return cfg.get(key, fallback)
+
+
+def resolve_default_db_path(explicit: Optional[str] = None) -> Path:
+    if explicit:
+        return Path(explicit)
+    env_override = os.environ.get("MERCHANTMASTER_SNAPSHOT_DB", "").strip()
+    if env_override:
+        return Path(env_override)
+    cfg = load_runner_config()
+    saved = cfg.get("db_path")
+    if isinstance(saved, str) and saved.strip():
+        return Path(saved.strip())
+    return default_db_path()
+
+
+def _read_wow_install_paths_from_registry() -> List[Path]:
+    """Read-only lookup of World of Warcraft install folders from Windows Registry."""
+    if sys.platform != "win32":
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    hives = {
+        "HKLM": winreg.HKEY_LOCAL_MACHINE,
+        "HKCU": winreg.HKEY_CURRENT_USER,
+    }
+    paths: List[Path] = []
+    seen: Set[str] = set()
+    wow64 = getattr(winreg, "KEY_WOW64_64KEY", 0)
+    access_flags = (winreg.KEY_READ, winreg.KEY_READ | wow64) if wow64 else (winreg.KEY_READ,)
+    for hive_name, subkey, value_name in _WOW_UNINSTALL_REG_PATHS:
+        hive = hives.get(hive_name)
+        if hive is None:
+            continue
+        for sam in access_flags:
+            try:
+                with winreg.OpenKey(hive, subkey, 0, sam) as key:
+                    raw_val, _ = winreg.QueryValueEx(key, value_name)
+                    txt = str(raw_val or "").strip().strip('"')
+                    if not txt:
+                        continue
+                    root = Path(txt)
+                    if root.name.lower() == "_forever_":
+                        cand_list = [root / "Interface" / "AddOns"]
+                    else:
+                        cand_list = [
+                            root / "_forever_" / "Interface" / "AddOns",
+                            root / "Interface" / "AddOns",
+                        ]
+                    for cand in cand_list:
+                        norm = str(cand).lower()
+                        if norm not in seen:
+                            seen.add(norm)
+                            paths.append(cand)
+            except OSError:
+                continue
+    return paths
+
+
+def _collect_wow_addons_candidates() -> List[Path]:
+    candidates: List[Path] = []
+    seen: Set[str] = set()
+
+    def add(p: Path) -> None:
+        norm = str(p).lower()
+        if norm not in seen:
+            seen.add(norm)
+            candidates.append(p)
+
+    for reg_cand in _read_wow_install_paths_from_registry():
+        add(reg_cand)
+
+    for env_key in ("PROGRAMFILES(X86)", "PROGRAMFILES"):
+        base_txt = os.environ.get(env_key, "").strip()
+        if base_txt:
+            add(Path(base_txt) / "World of Warcraft" / "_forever_" / "Interface" / "AddOns")
+
+    if sys.platform == "win32":
+        for drive in ("C", "D", "E", "F", "G"):
+            root = Path(f"{drive}:\\")
+            for sub in _WOW_COMMON_SUBDIRS:
+                add(root / sub / "_forever_" / "Interface" / "AddOns")
+    elif sys.platform == "darwin":
+        add(Path("/Applications/World of Warcraft/_forever_/Interface/AddOns"))
+
+    return candidates
+
+
+def detect_wow_addons_dir(
+    extra_candidates: Optional[Sequence[Path | str]] = None,
+) -> Optional[Path]:
+    """Auto-detect WoW Forever Interface\\AddOns, preferring installs with MerchantMaster."""
+    candidates: List[Path] = (
+        [Path(c) for c in extra_candidates]
+        if extra_candidates is not None
+        else _collect_wow_addons_candidates()
+    )
+    existing = [p for p in candidates if p.is_dir()]
+    if not existing:
+        return None
+    for p in existing:
+        if (p / "MerchantMaster" / "Data_Recipes.lua").is_file():
+            return p
+    for p in existing:
+        if (p / "MerchantMaster").is_dir():
+            return p
+    return existing[0]
+
+
+def normalize_snapshots_out_dir(raw_path: Path | str) -> Path:
+    """Normalize a selected WoW or AddOns folder to .../Interface/AddOns/MerchantMaster_Snapshots."""
+    p = Path(str(raw_path).strip())
+    low = p.name.lower()
+    if low == "addons":
+        return p / "MerchantMaster_Snapshots"
+    if low == "interface":
+        return p / "AddOns" / "MerchantMaster_Snapshots"
+    if low == "_forever_":
+        return p / "Interface" / "AddOns" / "MerchantMaster_Snapshots"
+    if (p / "_forever_").is_dir():
+        return p / "_forever_" / "Interface" / "AddOns" / "MerchantMaster_Snapshots"
+    return p
+
+
+def _default_platform_addons_dir() -> Path:
+    if sys.platform == "win32":
+        return Path(r"C:\Program Files (x86)\World of Warcraft\_forever_\Interface\AddOns")
+    return Path.home() / "World of Warcraft" / "_forever_" / "Interface" / "AddOns"
+
+
+def resolve_default_addons_dir(explicit: Optional[Path | str] = None) -> Path:
+    """Resolve WoW AddOns directory via explicit arg -> env -> runner_config -> auto-detect -> platform default."""
+    if explicit:
+        return Path(explicit)
+    env_override = os.environ.get("MERCHANTMASTER_ADDONS_DIR", "").strip()
+    if env_override:
+        return Path(env_override)
+    cfg = load_runner_config()
+    saved = cfg.get("addons_dir")
+    if isinstance(saved, str) and saved.strip():
+        return Path(saved.strip())
+    saved_out = cfg.get("out_dir")
+    if isinstance(saved_out, str) and saved_out.strip():
+        out_p = Path(saved_out.strip())
+        if out_p.name.lower() == "merchantmaster_snapshots":
+            return out_p.parent
+    detected = detect_wow_addons_dir()
+    if detected is not None:
+        return detected
+    return _default_platform_addons_dir()
+
+
+DEFAULT_ADDONS_DIR = resolve_default_addons_dir()
+ADDONS_DIR = DEFAULT_ADDONS_DIR
+MM_DIR = DEFAULT_ADDONS_DIR / "MerchantMaster"
+DEFAULT_OUT_DIR = DEFAULT_ADDONS_DIR / "MerchantMaster_Snapshots"
+DEFAULT_CATALOG_PATH = DEFAULT_ADDONS_DIR / "MerchantMaster" / "Data_Recipes.lua"
+_INITIAL_DEFAULT_OUT_DIR = DEFAULT_OUT_DIR
+_INITIAL_DEFAULT_CATALOG_PATH = DEFAULT_CATALOG_PATH
+
+
+def resolve_default_out_dir(explicit: Optional[str] = None) -> Path:
+    if explicit:
+        return Path(explicit)
+    if DEFAULT_OUT_DIR != _INITIAL_DEFAULT_OUT_DIR:
+        return Path(DEFAULT_OUT_DIR)
+    cfg = load_runner_config()
+    saved = cfg.get("out_dir")
+    if isinstance(saved, str) and saved.strip():
+        return Path(saved.strip())
+    return resolve_default_addons_dir() / "MerchantMaster_Snapshots"
+
+
+def resolve_default_catalog_path(explicit: Optional[Path | str] = None) -> Path:
+    if explicit:
+        return Path(explicit)
+    if DEFAULT_CATALOG_PATH != _INITIAL_DEFAULT_CATALOG_PATH:
+        return Path(DEFAULT_CATALOG_PATH)
+    cfg = load_runner_config()
+    saved = cfg.get("catalog_path")
+    if isinstance(saved, str) and saved.strip():
+        return Path(saved.strip())
+    return resolve_default_addons_dir() / "MerchantMaster" / "Data_Recipes.lua"
+
+
+@dataclass
+class SnapshotConfig:
+    """Runtime configuration for Snapshot Builder operations."""
+
+    db_path: Path = field(default_factory=resolve_default_db_path)
+    out_dir: Path = field(default_factory=resolve_default_out_dir)
+    catalog_path: Path = field(default_factory=resolve_default_catalog_path)
+    retention_days: int = field(
+        default_factory=lambda: int(_default_cfg_value("retention_days", RETENTION_DAYS))
+    )
+    max_export_bytes: int = field(
+        default_factory=lambda: int(
+            _default_cfg_value("max_export_bytes", MAX_EXPORT_BYTES)
+        )
+    )
+    blizzard_region: str = field(
+        default_factory=lambda: os.environ.get("BLIZZARD_REGION", "").strip().lower()
+        or str(_default_cfg_value("region", DEFAULT_BLIZZARD_REGION)).strip().lower()
+        or DEFAULT_BLIZZARD_REGION
+    )
+    blizzard_house_map: Dict[HouseKey, str] = field(
+        default_factory=load_blizzard_house_map
+    )
+    blizzard_compare_house_map: Dict[HouseKey, str] = field(
+        default_factory=load_blizzard_compare_house_map
+    )
+    tz: Optional[tzinfo] = None

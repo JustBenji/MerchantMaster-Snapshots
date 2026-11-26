@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Lua 5.1
+        run: sudo apt-get update && sudo apt-get install -y lua5.1
+
+      - name: Run unit test suite
+        run: python -B -m unittest discover -s snapshot_builder/tests -v
+
+      - name: Verify pip package install and CLI entrypoint
+        run: |
+          python -m pip install --no-deps .
+          python -m snapshot_builder --help
+          mm-snapshots --help
+
+      - name: Check repository hygiene
+        run: |
+          ! git grep -nE '([A-Za-z]:[/\\]+(?:Users|Games|Second-Brain|AppData)|/(?:Users|home)/|F:\\|F:/|BLIZZARD_CLIENT_SECRET\s*=|@(?:gmail|hotmail|outlook)\.com)' -- ':!.github'
