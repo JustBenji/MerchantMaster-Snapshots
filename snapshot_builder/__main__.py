@@ -30,10 +30,13 @@ if __package__ in (None, ""):
         DEFAULT_BLIZZARD_REGION,
         DEFAULT_CATALOG_PATH,
         DEFAULT_OUT_DIR,
+        ENV_CLIENT_ID,
+        ENV_CLIENT_SECRET,
         MAX_EXPORT_BYTES,
         RETENTION_DAYS,
         SnapshotConfig,
         clear_blizzard_house_map,
+        default_data_dir,
         default_db_path,
         default_house_map_path,
         get_blizzard_credentials,
@@ -67,10 +70,13 @@ else:
         DEFAULT_BLIZZARD_REGION,
         DEFAULT_CATALOG_PATH,
         DEFAULT_OUT_DIR,
+        ENV_CLIENT_ID,
+        ENV_CLIENT_SECRET,
         MAX_EXPORT_BYTES,
         RETENTION_DAYS,
         SnapshotConfig,
         clear_blizzard_house_map,
+        default_data_dir,
         default_db_path,
         default_house_map_path,
         get_blizzard_credentials,
@@ -123,20 +129,18 @@ _SECRET_TOKEN_RE = re.compile(
 
 
 def default_log_path() -> Path:
-    """Resolve the default rotating sync log path (%LOCALAPPDATA%\\MerchantMaster\\sync.log)."""
+    """Resolve the default rotating sync log path (<data_dir>/sync.log)."""
     env_override = os.environ.get("MERCHANTMASTER_SYNC_LOG", "").strip()
     if env_override:
         return Path(env_override)
-    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-    base = Path(local_app_data) if local_app_data else Path.home()
-    return base / "MerchantMaster" / "sync.log"
+    return default_data_dir() / "sync.log"
 
 
 def _sanitize_log_message(message: str) -> str:
     """Strip any accidental credential/token patterns before logging or storing."""
     cleaned = _SECRET_TOKEN_RE.sub(r"\1[REDACTED]", str(message))
     secrets_to_scrub: List[str] = []
-    for env_key in ("BLIZZARD_CLIENT_ID", "BLIZZARD_CLIENT_SECRET"):
+    for env_key in (ENV_CLIENT_ID, ENV_CLIENT_SECRET):
         secret_val = os.environ.get(env_key, "").strip()
         if secret_val:
             secrets_to_scrub.append(secret_val)
@@ -830,9 +834,21 @@ def run_install_task(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-    print("Command:", " ".join(res["command"]))
-    if args.dry_run and res.get("xml"):
-        print(res["xml"])
+    if res.get("command"):
+        print("Command:", " ".join(res["command"]))
+    if args.dry_run:
+        if res.get("xml"):
+            print(res["xml"])
+        if res.get("service"):
+            print("--- service ---")
+            print(res["service"])
+        if res.get("timer"):
+            print("--- timer ---")
+            print(res["timer"])
+        if res.get("cron_line"):
+            print(res["cron_line"])
+        if res.get("plist"):
+            print(res["plist"])
     if res.get("stdout"):
         print(res["stdout"])
     if res.get("stderr"):
@@ -842,7 +858,8 @@ def run_install_task(args: argparse.Namespace) -> int:
 
 def run_uninstall_task(args: argparse.Namespace) -> int:
     res = uninstall_task(dry_run=bool(args.dry_run))
-    print("Command:", " ".join(res["command"]))
+    if res.get("command"):
+        print("Command:", " ".join(res["command"]))
     if res.get("stdout"):
         print(res["stdout"])
     if res.get("stderr"):
@@ -1020,7 +1037,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_inst = sub.add_parser(
         "install-task",
-        help="Register per-user Windows Scheduled Task (default: every 15 minutes)",
+        help="Register per-user background scheduled task (default: every 15 minutes)",
     )
     p_inst.add_argument("--source", choices=("blizzard",), default="blizzard")
     p_inst.add_argument("--db", default=None)
@@ -1029,18 +1046,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--every-minutes",
         type=int,
         default=DEFAULT_INTERVAL_MINUTES,
-        help="Schedule interval in minutes (1..1439, default: 15; 60 uses PT1H)",
+        help="Schedule interval in minutes (1..1439, default: 15; 60 uses 1h)",
     )
-    p_inst.add_argument("--dry-run", action="store_true", help="Print schtasks command without executing")
+    p_inst.add_argument("--dry-run", action="store_true", help="Print scheduler command/definition without executing")
     p_inst.set_defaults(func=run_install_task)
 
-    p_uninst = sub.add_parser("uninstall-task", help="Remove per-user Windows Scheduled Task")
-    p_uninst.add_argument("--dry-run", action="store_true", help="Print schtasks command without executing")
+    p_uninst = sub.add_parser("uninstall-task", help="Remove per-user background scheduled task")
+    p_uninst.add_argument("--dry-run", action="store_true", help="Print scheduler command without executing")
     p_uninst.set_defaults(func=run_uninstall_task)
 
     p_cfg = sub.add_parser(
         "configure",
-        help="Configure region, Forever server/house, schedule, retention, storage paths, or HKCU API credentials",
+        help="Configure region, Forever server/house, schedule, retention, storage paths, or API credentials",
     )
     p_cfg.add_argument("--region", choices=("eu", "us", "kr", "tw"), default=None)
     p_cfg.add_argument(
@@ -1057,10 +1074,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--db-path", default=None, help="Custom snapshots.sqlite3 path")
     p_cfg.add_argument("--out-dir", default=None, help="Custom MerchantMaster_Snapshots dir")
     p_cfg.add_argument("--source", choices=("blizzard",), default=None)
-    p_cfg.add_argument("--client-id", default=None, help="Blizzard API Client ID (saved to HKCU Environment only)")
-    p_cfg.add_argument("--client-secret", default=None, help="Blizzard API Client Secret (saved to HKCU Environment only)")
+    p_cfg.add_argument(
+        "--client-id",
+        default=None,
+        help="Blizzard API Client ID (saved to user environment on Windows or mode-0600 credentials.env on Linux/macOS)",
+    )
+    p_cfg.add_argument(
+        "--client-secret",
+        default=None,
+        help="Blizzard API Client Secret (saved to user environment on Windows or mode-0600 credentials.env on Linux/macOS)",
+    )
     p_cfg.add_argument("--prompt-creds", action="store_true", help="Prompt interactively for masked Blizzard credentials")
-    p_cfg.add_argument("--apply-task", action="store_true", help="Install/update the Windows Scheduled Task")
+    p_cfg.add_argument("--apply-task", action="store_true", help="Install/update the background scheduled task")
     p_cfg.add_argument("--sync-now", action="store_true", help="Run sync and export immediately after saving")
     p_cfg.add_argument("--vacuum", action="store_true", help="Checkpoint WAL and VACUUM SQLite database")
     p_cfg.set_defaults(func=run_configure)

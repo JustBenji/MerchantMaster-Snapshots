@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import queue
+import subprocess
+import sys
 import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import webbrowser
@@ -218,15 +220,68 @@ def apply_gui_values(
     }
 
 
+def _credential_storage_label(platform: Optional[str] = None) -> str:
+    """Return an OS-aware label describing where Blizzard API credentials are stored."""
+    plat = platform if platform is not None else sys.platform
+    if plat == "win32":
+        return "1. Blizzard API Credentials (Windows HKCU User Environment only)"
+    if plat == "darwin":
+        return "1. Blizzard API Credentials (owner-only ~/Library/Application Support/MerchantMaster/credentials.env)"
+    return "1. Blizzard API Credentials (owner-only ~/.config/merchantmaster/credentials.env)"
+
+
+def open_folder_in_file_manager(
+    folder: Path | str,
+    platform: Optional[str] = None,
+) -> bool:
+    """Open a local folder in the OS file manager (Explorer, Finder, or xdg-open)."""
+    target = Path(folder)
+    if not target.is_dir():
+        return False
+    plat = platform if platform is not None else sys.platform
+    try:
+        if plat == "win32" and hasattr(os, "startfile"):
+            os.startfile(str(target))
+            return True
+        if plat == "darwin":
+            subprocess.Popen(["open", str(target)])
+            return True
+        subprocess.Popen(["xdg-open", str(target)])
+        return True
+    except OSError:
+        return False
+
+
 def launch_gui() -> int:
-    """Open the Tkinter Setup & Runner Console window."""
+    """Open the Tkinter Setup & Runner Console window (with clean headless fallback)."""
     import argparse
-    import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
+
+    try:
+        import tkinter as tk
+        from tkinter import filedialog, messagebox, ttk
+    except Exception as exc:
+        print(
+            f"Setup GUI unavailable (Tkinter could not be loaded: {exc}).\n"
+            "Use the terminal setup instead:\n"
+            "  mm-snapshots configure --prompt-creds --region eu --house Normal-Horde --apply-task --sync-now",
+            file=sys.stderr,
+        )
+        return 1
+
     from .__main__ import run_sync
 
     state = build_gui_state()
-    root = tk.Tk()
+    try:
+        root = tk.Tk()
+    except Exception as exc:
+        print(
+            f"Setup GUI unavailable (no graphical display: {exc}).\n"
+            "Use the terminal setup instead:\n"
+            "  mm-snapshots configure --prompt-creds --region eu --house Normal-Horde --apply-task --sync-now",
+            file=sys.stderr,
+        )
+        return 1
+
     root.title("MerchantMaster Setup & Runner Console")
     root.geometry("820x710")
     root.minsize(720, 640)
@@ -243,7 +298,7 @@ def launch_gui() -> int:
     # 1. Blizzard Credentials
     cred_box = ttk.LabelFrame(
         main_frame,
-        text="1. Blizzard API Credentials (Windows HKCU User Environment only)",
+        text=_credential_storage_label(),
         padding=10,
     )
     cred_box.pack(fill="x", **pad)
@@ -412,7 +467,8 @@ def launch_gui() -> int:
             return f"MerchantMaster addon detected in {addons_dir}"
         if addons_dir and (addons_dir / "MerchantMaster").is_dir():
             return f"MerchantMaster folder detected in {addons_dir}"
-        return "Select your WoW _forever_\\Interface\\AddOns folder if not auto-detected"
+        sep = "\\" if sys.platform == "win32" else "/"
+        return f"Select your WoW _forever_{sep}Interface{sep}AddOns folder if not auto-detected"
 
     addon_status_var = tk.StringVar(value=_addon_detect_text(out_dir_var.get()))
 
@@ -551,8 +607,8 @@ def launch_gui() -> int:
 
     def on_open_data_dir() -> None:
         folder = Path(db_path_var.get()).parent
-        if folder.is_dir() and hasattr(os, "startfile"):
-            os.startfile(str(folder))
+        if not open_folder_in_file_manager(folder):
+            enqueue_log(f"[open] could not open data folder: {folder}")
 
     ttk.Button(act_row, text="Save, Schedule & Sync Now", command=on_save_schedule_sync).pack(
         side="left", padx=(0, 6)

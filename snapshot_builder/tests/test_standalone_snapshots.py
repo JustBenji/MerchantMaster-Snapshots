@@ -97,7 +97,7 @@ class TestStandaloneDefaultsAndCLI(unittest.TestCase):
         args_text = root.findtext("t:Actions/t:Exec/t:Arguments", namespaces=ns) or ""
         self.assertIn("--source blizzard", args_text)
 
-        dry = install_task(dry_run=True, interval_minutes=15)
+        dry = install_task(dry_run=True, interval_minutes=15, platform="win32")
         self.assertTrue(dry["ok"])
         self.assertIn("--source blizzard", dry["xml"])
 

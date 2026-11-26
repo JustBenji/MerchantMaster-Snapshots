@@ -16,6 +16,7 @@ from .config import (
     LATEST_CHUNK_SIZE,
     MAX_EXPORT_BYTES,
     RETENTION_DAYS,
+    default_data_dir,
     encode_base32,
     has_blizzard_credentials,
     load_blizzard_house_map,
@@ -85,8 +86,13 @@ end
 
 local function buildSetupCommands(cfg)
 	local opts = type(cfg) == "table" and cfg or {}
-	local py = safeStr(opts.pythonExe, "")
-	if py == "" then py = DEFAULT_PYTHON end
+	local osMode = safeStr(opts.osMode, "windows"):lower()
+	if osMode ~= "windows" and osMode ~= "linux" and osMode ~= "macos" then
+		osMode = "windows"
+	end
+
+	local rawPy = safeStr(opts.pythonExe, "")
+	local py = rawPy ~= "" and rawPy or DEFAULT_PYTHON
 	local snapDir = safeStr(opts.snapDir, "")
 	if snapDir == "" then snapDir = safeStr(opts.mmDir, "") end
 	if snapDir == "" then snapDir = safeStr(opts.dir, "") end
@@ -118,24 +124,50 @@ local function buildSetupCommands(cfg)
 	local outDir = safeStr(opts.outDir, ""):match("^%s*(.-)%s*$")
 
 	local cmdPrefix
-	if snapDir ~= "" then
-		cmdPrefix = format("cd %s; & %s -m snapshot_builder ", quotePS(snapDir), quotePS(py))
-	elseif py ~= DEFAULT_PYTHON then
-		cmdPrefix = format("& %s -m snapshot_builder ", quotePS(py))
+	if osMode == "linux" then
+		local linuxPy = (rawPy ~= "" and rawPy ~= DEFAULT_PYTHON) and rawPy or "python3"
+		if snapDir ~= "" then
+			cmdPrefix = format("cd %s && %s -m snapshot_builder ", quotePS(snapDir), quotePS(linuxPy))
+		elseif rawPy ~= "" and rawPy ~= DEFAULT_PYTHON then
+			cmdPrefix = format("%s -m snapshot_builder ", quotePS(rawPy))
+		else
+			cmdPrefix = "~/.local/bin/mm-snapshots "
+		end
+	elseif osMode == "macos" then
+		local macPy = (rawPy ~= "" and rawPy ~= DEFAULT_PYTHON) and rawPy or "python3"
+		if snapDir ~= "" then
+			cmdPrefix = format("cd %s && %s -m snapshot_builder ", quotePS(snapDir), quotePS(macPy))
+		elseif macPy ~= "python3" then
+			cmdPrefix = format("%s -m snapshot_builder ", quotePS(macPy))
+		else
+			cmdPrefix = "python3 -m snapshot_builder "
+		end
 	else
-		cmdPrefix = "python -m snapshot_builder "
+		if snapDir ~= "" then
+			cmdPrefix = format("cd %s; & %s -m snapshot_builder ", quotePS(snapDir), quotePS(py))
+		elseif py ~= DEFAULT_PYTHON then
+			cmdPrefix = format("& %s -m snapshot_builder ", quotePS(py))
+		else
+			cmdPrefix = "python -m snapshot_builder "
+		end
 	end
 	local guiCmd = cmdPrefix .. "setup-gui"
 
-	local cfgParts = {
-		"configure",
-		"--region", region,
-		"--clear-houses",
-		"--house", quotePS(houseArg),
-		"--every-minutes", tostring(intervalMin),
-		"--retention-days", tostring(retentionDays),
-		"--max-export-mb", tostring(maxExportMB),
-	}
+	local cfgParts = { "configure" }
+	if osMode ~= "windows" then
+		cfgParts[#cfgParts + 1] = "--prompt-creds"
+	end
+	cfgParts[#cfgParts + 1] = "--region"
+	cfgParts[#cfgParts + 1] = region
+	cfgParts[#cfgParts + 1] = "--clear-houses"
+	cfgParts[#cfgParts + 1] = "--house"
+	cfgParts[#cfgParts + 1] = quotePS(houseArg)
+	cfgParts[#cfgParts + 1] = "--every-minutes"
+	cfgParts[#cfgParts + 1] = tostring(intervalMin)
+	cfgParts[#cfgParts + 1] = "--retention-days"
+	cfgParts[#cfgParts + 1] = tostring(retentionDays)
+	cfgParts[#cfgParts + 1] = "--max-export-mb"
+	cfgParts[#cfgParts + 1] = tostring(maxExportMB)
 	if dbPath ~= "" then
 		cfgParts[#cfgParts + 1] = "--db-path"
 		cfgParts[#cfgParts + 1] = quotePS(dbPath)
@@ -148,12 +180,20 @@ local function buildSetupCommands(cfg)
 	cfgParts[#cfgParts + 1] = "--sync-now"
 	local configureCmd = cmdPrefix .. table.concat(cfgParts, " ")
 
-	local apiKeyCmd = table.concat({
-		'setx BLIZZARD_CLIENT_ID "<YOUR_CLIENT_ID>";',
-		'setx BLIZZARD_CLIENT_SECRET "<YOUR_CLIENT_SECRET>";',
-		format("setx BLIZZARD_REGION %s;", region),
-		format("%sdiscover --region %s --save-house %s", cmdPrefix, region, quotePS(houseArg)),
-	}, "\n")
+	local apiKeyCmd
+	if osMode == "windows" then
+		apiKeyCmd = table.concat({
+			'setx BLIZZARD_CLIENT_ID "<YOUR_CLIENT_ID>";',
+			'setx BLIZZARD_CLIENT_SECRET "<YOUR_CLIENT_SECRET>";',
+			format("setx BLIZZARD_REGION %s;", region),
+			format("%sdiscover --region %s --save-house %s", cmdPrefix, region, quotePS(houseArg)),
+		}, "\n")
+	else
+		apiKeyCmd = table.concat({
+			format("%sconfigure --prompt-creds --region %s --house %s", cmdPrefix, region, quotePS(houseArg)),
+			format("%sdiscover --region %s --save-house %s", cmdPrefix, region, quotePS(houseArg)),
+		}, "\n")
+	end
 
 	local discoverCmd = format("%sdiscover --region %s", cmdPrefix, region)
 
@@ -164,13 +204,15 @@ local function buildSetupCommands(cfg)
 		discoverCmd = discoverCmd,
 		houseSpec = houseArg,
 		region = region,
+		osMode = osMode,
 	}
 end
 
 if _G.MerchantMasterAPI and type(_G.MerchantMasterAPI.RegisterSnapshotExtension) == "function" then
 	_G.MerchantMasterAPI.RegisterSnapshotExtension({
 		apiVersion = 1,
-		version = "1.0.0",
+		version = "1.1.0",
+		supportsOsMode = true,
 		setupEnabled = true,
 		overviewEnabled = true,
 		dbTablesEnabled = true,
@@ -389,9 +431,7 @@ def _read_sync_log_stats(db_path: Path) -> Dict[str, int]:
         candidates.append(Path(env_log))
     if str(db_path) != ":memory:":
         candidates.append(db_path.parent / "sync.log")
-    local_app = os.environ.get("LOCALAPPDATA", "").strip()
-    if local_app:
-        candidates.append(Path(local_app) / "MerchantMaster" / "sync.log")
+    candidates.append(default_data_dir() / "sync.log")
 
     log_file: Optional[Path] = None
     for cand in candidates:

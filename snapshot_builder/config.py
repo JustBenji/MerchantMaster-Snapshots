@@ -9,7 +9,9 @@ import logging
 import os
 from pathlib import Path
 import re
+import stat
 import sys
+import time
 from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
 BASE32_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUV"
@@ -32,6 +34,8 @@ HEAT7X24_CHUNK_SIZE = 300
 
 DEFAULT_BLIZZARD_REGION = "eu"
 TASK_NAME = "MerchantMaster-SnapshotSync"
+ENV_CLIENT_ID = "BLIZZARD_CLIENT_ID"
+ENV_CLIENT_SECRET = "BLIZZARD_CLIENT_SECRET"
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 _WOW_UNINSTALL_REG_PATHS: Tuple[Tuple[str, str, str], ...] = (
@@ -54,28 +58,69 @@ _CATALOG_ITEM_RE = re.compile(r"^\s*I\((\d+),", re.MULTILINE)
 HouseKey = Union[int, Tuple[int, int]]
 
 
+def default_data_dir(platform: Optional[str] = None) -> Path:
+    """Resolve the default per-user MerchantMaster data directory.
+
+    Honors MERCHANTMASTER_DATA_DIR override if set.
+    - win32: %LOCALAPPDATA%\\MerchantMaster (or ~/MerchantMaster)
+    - darwin: ~/Library/Application Support/MerchantMaster
+    - Linux/POSIX: $XDG_DATA_HOME/MerchantMaster (default ~/.local/share/MerchantMaster),
+      falling back to legacy ~/MerchantMaster if XDG_DATA_HOME is unset, the XDG
+      folder does not exist yet, and ~/MerchantMaster already contains
+      snapshots.sqlite3 or runner_config.json.
+    """
+    env_override = os.environ.get("MERCHANTMASTER_DATA_DIR", "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    plat = platform if platform is not None else sys.platform
+    if plat == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(local_app_data) if local_app_data else Path.home()
+        return base / "MerchantMaster"
+    if plat == "darwin":
+        return Path.home() / "Library" / "Application Support" / "MerchantMaster"
+    xdg_data_home = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg_data_home).expanduser() if xdg_data_home else (Path.home() / ".local" / "share")
+    xdg_dir = base / "MerchantMaster"
+    if not xdg_data_home and not xdg_dir.exists():
+        legacy_dir = Path.home() / "MerchantMaster"
+        if (
+            (legacy_dir / "snapshots.sqlite3").is_file()
+            or (legacy_dir / "runner_config.json").is_file()
+        ):
+            return legacy_dir
+    return xdg_dir
+
+
+def default_credentials_path(platform: Optional[str] = None) -> Path:
+    """Resolve the default owner-only credentials.env path on Linux/macOS."""
+    env_override = os.environ.get("MERCHANTMASTER_CREDENTIALS_FILE", "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    plat = platform if platform is not None else sys.platform
+    if plat == "darwin":
+        return default_data_dir("darwin") / "credentials.env"
+    xdg_config_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg_config_home).expanduser() if xdg_config_home else (Path.home() / ".config")
+    return base / "merchantmaster" / "credentials.env"
+
+
 def default_db_path() -> Path:
     """Resolve the default SQLite database path (outside AddOns/git)."""
     env_override = os.environ.get("MERCHANTMASTER_SNAPSHOT_DB", "").strip()
     if env_override:
         return Path(env_override)
-    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-    base = Path(local_app_data) if local_app_data else Path.home()
-    return base / "MerchantMaster" / "snapshots.sqlite3"
+    return default_data_dir() / "snapshots.sqlite3"
 
 
 def default_house_map_path() -> Path:
     """Resolve the default non-secret Blizzard house map JSON path."""
-    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-    base = Path(local_app_data) if local_app_data else Path.home()
-    return base / "MerchantMaster" / "house_map.json"
+    return default_data_dir() / "house_map.json"
 
 
 def default_compare_house_map_path() -> Path:
     """Resolve the default non-secret latest-only compare house map JSON path."""
-    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-    base = Path(local_app_data) if local_app_data else Path.home()
-    return base / "MerchantMaster" / "compare_houses.json"
+    return default_data_dir() / "compare_houses.json"
 
 
 def encode_base32(value: int) -> str:
@@ -145,9 +190,7 @@ def load_catalog_ids(
     return {int(m.group(1)) for m in _CATALOG_ITEM_RE.finditer(text)}
 
 
-_ALLOWED_WINREG_ENV_KEYS = frozenset(
-    {"BLIZZARD_CLIENT_ID", "BLIZZARD_CLIENT_SECRET"}
-)
+_ALLOWED_WINREG_ENV_KEYS = frozenset({ENV_CLIENT_ID, ENV_CLIENT_SECRET})
 
 
 def _read_windows_user_env(name: str) -> str:
@@ -166,17 +209,121 @@ def _read_windows_user_env(name: str) -> str:
         return ""
 
 
-def get_blizzard_credentials() -> Optional[Tuple[str, str]]:
-    """Read Blizzard OAuth credentials from os.environ (or HKCU\\Environment on Windows).
+def _read_credentials_file(path: Optional[Path] = None) -> Dict[str, str]:
+    """Read Blizzard OAuth credentials from an owner-only credentials.env file."""
+    target = Path(path) if path is not None else default_credentials_path()
+    if not target.is_file():
+        return {}
+    out: Dict[str, str] = {}
+    try:
+        text = target.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+            if "=" not in line:
+                continue
+        key, val = line.split("=", 1)
+        k = key.strip()
+        if k not in _ALLOWED_WINREG_ENV_KEYS:
+            continue
+        v = val.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1].strip()
+        if v:
+            out[k] = v
+    return out
 
-    Credentials are never cached on disk, logged, or printed.
+
+def _write_credentials_file(
+    updates: Dict[str, str],
+    path: Optional[Path] = None,
+) -> Path:
+    """Atomically merge and persist credentials to an owner-only (0600) credentials.env file."""
+    target = Path(path) if path is not None else default_credentials_path()
+    merged = _read_credentials_file(target)
+    for k, v in updates.items():
+        if k not in _ALLOWED_WINREG_ENV_KEYS:
+            continue
+        clean_v = str(v).replace("\r", "").replace("\n", "").strip()
+        if clean_v:
+            merged[k] = clean_v
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(target.parent, 0o700)
+        except OSError:
+            pass
+
+    lines = ["# MerchantMaster Blizzard API credentials (owner-only 0600)"]
+    for key in (ENV_CLIENT_ID, ENV_CLIENT_SECRET):
+        if key in merged:
+            lines.append(f"{key}={merged[key]}")
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+
+    tmp_path = target.with_name(
+        f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp"
+    )
+    fd: Optional[int] = None
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        fd = os.open(str(tmp_path), flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd = None
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+        if os.name != "nt":
+            try:
+                mode = stat.S_IMODE(target.stat().st_mode)
+                if mode != 0o600:
+                    os.chmod(target, 0o600)
+            except OSError:
+                pass
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def get_blizzard_credentials(
+    platform: Optional[str] = None,
+) -> Optional[Tuple[str, str]]:
+    """Read Blizzard OAuth credentials from os.environ, HKCU (Windows), or credentials.env (POSIX).
+
+    os.environ always takes precedence; credentials are never logged or printed.
     """
-    client_id = os.environ.get("BLIZZARD_CLIENT_ID", "").strip()
-    client_secret = os.environ.get("BLIZZARD_CLIENT_SECRET", "").strip()
-    if not client_id:
-        client_id = _read_windows_user_env("BLIZZARD_CLIENT_ID")
-    if not client_secret:
-        client_secret = _read_windows_user_env("BLIZZARD_CLIENT_SECRET")
+    plat = platform if platform is not None else sys.platform
+    client_id = os.environ.get(ENV_CLIENT_ID, "").strip()
+    client_secret = os.environ.get(ENV_CLIENT_SECRET, "").strip()
+    if plat == "win32":
+        if not client_id:
+            client_id = _read_windows_user_env(ENV_CLIENT_ID)
+        if not client_secret:
+            client_secret = _read_windows_user_env(ENV_CLIENT_SECRET)
+    else:
+        if not client_id or not client_secret:
+            file_creds = _read_credentials_file(default_credentials_path(platform=plat))
+            if not client_id:
+                client_id = file_creds.get(ENV_CLIENT_ID, "")
+            if not client_secret:
+                client_secret = file_creds.get(ENV_CLIENT_SECRET, "")
     if not client_id or not client_secret:
         return None
     return client_id, client_secret
@@ -358,9 +505,7 @@ def default_runner_config_path() -> Path:
     env_override = os.environ.get("MERCHANTMASTER_RUNNER_CONFIG", "").strip()
     if env_override:
         return Path(env_override)
-    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-    base = Path(local_app_data) if local_app_data else Path.home()
-    return base / "MerchantMaster" / "runner_config.json"
+    return default_data_dir() / "runner_config.json"
 
 
 def _sanitize_runner_config(raw: object) -> Dict[str, object]:
@@ -436,32 +581,44 @@ def save_runner_config(
     return target
 
 
-def has_blizzard_credentials() -> Dict[str, bool]:
+def has_blizzard_credentials(platform: Optional[str] = None) -> Dict[str, bool]:
     """Return boolean existence flags for Blizzard OAuth credentials without values."""
-    cid = bool(os.environ.get("BLIZZARD_CLIENT_ID", "").strip())
-    if not cid:
-        cid = bool(_read_windows_user_env("BLIZZARD_CLIENT_ID"))
-    csec = bool(os.environ.get("BLIZZARD_CLIENT_SECRET", "").strip())
-    if not csec:
-        csec = bool(_read_windows_user_env("BLIZZARD_CLIENT_SECRET"))
+    plat = platform if platform is not None else sys.platform
+    cid = bool(os.environ.get(ENV_CLIENT_ID, "").strip())
+    csec = bool(os.environ.get(ENV_CLIENT_SECRET, "").strip())
+    if plat == "win32":
+        if not cid:
+            cid = bool(_read_windows_user_env(ENV_CLIENT_ID))
+        if not csec:
+            csec = bool(_read_windows_user_env(ENV_CLIENT_SECRET))
+    else:
+        if not cid or not csec:
+            file_creds = _read_credentials_file(default_credentials_path(platform=plat))
+            if not cid:
+                cid = bool(file_creds.get(ENV_CLIENT_ID, ""))
+            if not csec:
+                csec = bool(file_creds.get(ENV_CLIENT_SECRET, ""))
     return {"client_id": cid, "client_secret": csec, "configured": bool(cid and csec)}
 
 
 def set_blizzard_credentials(
     client_id: Optional[str] = None,
     client_secret: Optional[str] = None,
+    platform: Optional[str] = None,
 ) -> bool:
-    """Persist Blizzard OAuth credentials strictly to HKCU\\Environment (never to files)."""
+    """Persist Blizzard OAuth credentials to HKCU\\Environment (Windows) or 0600 credentials.env (POSIX)."""
     updates: Dict[str, str] = {}
     if client_id is not None and client_id.strip():
-        updates["BLIZZARD_CLIENT_ID"] = client_id.strip()
+        updates[ENV_CLIENT_ID] = client_id.strip()
     if client_secret is not None and client_secret.strip():
-        updates["BLIZZARD_CLIENT_SECRET"] = client_secret.strip()
+        updates[ENV_CLIENT_SECRET] = client_secret.strip()
     if not updates:
         return False
     for k, v in updates.items():
         os.environ[k] = v
-    if sys.platform != "win32":
+    plat = platform if platform is not None else sys.platform
+    if plat != "win32":
+        _write_credentials_file(updates, path=default_credentials_path(platform=plat))
         return True
     try:
         import ctypes
@@ -562,9 +719,40 @@ def _read_wow_install_paths_from_registry() -> List[Path]:
     return paths
 
 
-def _collect_wow_addons_candidates() -> List[Path]:
+def _add_wine_prefix_wow_candidates(
+    prefix_dir: Path,
+    add_fn: object,
+) -> None:
+    """Append standard WoW Forever AddOns candidates inside a Wine/Proton prefix."""
+    drive_c = prefix_dir / "drive_c"
+    for rel in (
+        Path("Program Files (x86)") / "World of Warcraft",
+        Path("Program Files") / "World of Warcraft",
+        Path("World of Warcraft"),
+    ):
+        add_fn(drive_c / rel / "_forever_" / "Interface" / "AddOns")
+
+
+def _safe_sorted_subdirs(parent: Path) -> List[Path]:
+    try:
+        if not parent.is_dir():
+            return []
+        return sorted(
+            (p for p in parent.iterdir() if p.is_dir()),
+            key=lambda p: p.name.lower(),
+        )
+    except OSError:
+        return []
+
+
+def _collect_wow_addons_candidates(
+    home: Optional[Path] = None,
+    platform: Optional[str] = None,
+) -> List[Path]:
     candidates: List[Path] = []
     seen: Set[str] = set()
+    plat = platform if platform is not None else sys.platform
+    home_dir = Path(home) if home is not None else Path.home()
 
     def add(p: Path) -> None:
         norm = str(p).lower()
@@ -572,33 +760,139 @@ def _collect_wow_addons_candidates() -> List[Path]:
             seen.add(norm)
             candidates.append(p)
 
-    for reg_cand in _read_wow_install_paths_from_registry():
-        add(reg_cand)
+    if plat == "win32":
+        for reg_cand in _read_wow_install_paths_from_registry():
+            add(reg_cand)
 
-    for env_key in ("PROGRAMFILES(X86)", "PROGRAMFILES"):
-        base_txt = os.environ.get(env_key, "").strip()
-        if base_txt:
-            add(Path(base_txt) / "World of Warcraft" / "_forever_" / "Interface" / "AddOns")
+        for env_key in ("PROGRAMFILES(X86)", "PROGRAMFILES"):
+            base_txt = os.environ.get(env_key, "").strip()
+            if base_txt:
+                add(
+                    Path(base_txt)
+                    / "World of Warcraft"
+                    / "_forever_"
+                    / "Interface"
+                    / "AddOns"
+                )
 
-    if sys.platform == "win32":
         for drive in ("C", "D", "E", "F", "G"):
             root = Path(f"{drive}:\\")
             for sub in _WOW_COMMON_SUBDIRS:
                 add(root / sub / "_forever_" / "Interface" / "AddOns")
-    elif sys.platform == "darwin":
-        add(Path("/Applications/World of Warcraft/_forever_/Interface/AddOns"))
+        return candidates
 
+    if plat == "darwin":
+        add(Path("/Applications/World of Warcraft/_forever_/Interface/AddOns"))
+        add(home_dir / "Applications" / "World of Warcraft" / "_forever_" / "Interface" / "AddOns")
+        add(home_dir / "Games" / "World of Warcraft" / "_forever_" / "Interface" / "AddOns")
+        return candidates
+
+    # Linux / POSIX: Wine, Lutris, Heroic, Bottles, Steam Proton (native & Flatpak).
+    wineprefix = os.environ.get("WINEPREFIX", "").strip()
+    if wineprefix:
+        _add_wine_prefix_wow_candidates(Path(wineprefix).expanduser(), add)
+
+    # Common Lutris & default Wine prefixes
+    for fixed_prefix in (
+        home_dir / "Games" / "battlenet",
+        home_dir / "Games" / "world-of-warcraft",
+        home_dir / "Games" / "blizzard",
+        home_dir / ".wine",
+    ):
+        _add_wine_prefix_wow_candidates(fixed_prefix, add)
+
+    # Any custom Lutris / Wine prefix directory under ~/Games or Flatpak Lutris
+    for games_root in (
+        home_dir / "Games",
+        home_dir / ".var" / "app" / "net.lutris.Lutris" / "data" / "Games",
+    ):
+        for sub in _safe_sorted_subdirs(games_root):
+            if (sub / "drive_c").is_dir():
+                _add_wine_prefix_wow_candidates(sub, add)
+            elif (sub / "pfx" / "drive_c").is_dir():
+                _add_wine_prefix_wow_candidates(sub / "pfx", add)
+            elif (sub / "_forever_" / "Interface" / "AddOns").is_dir():
+                add(sub / "_forever_" / "Interface" / "AddOns")
+
+    # Heroic Games Launcher prefixes (native + Flatpak)
+    for heroic_root in (
+        home_dir / "Games" / "Heroic" / "Prefixes",
+        home_dir
+        / ".var"
+        / "app"
+        / "com.heroicgameslauncher.hgl"
+        / "config"
+        / "heroic"
+        / "Prefixes",
+    ):
+        for sub in _safe_sorted_subdirs(heroic_root):
+            if (sub / "drive_c").is_dir():
+                _add_wine_prefix_wow_candidates(sub, add)
+            if (sub / "pfx" / "drive_c").is_dir():
+                _add_wine_prefix_wow_candidates(sub / "pfx", add)
+            for nested in _safe_sorted_subdirs(sub):
+                if (nested / "drive_c").is_dir():
+                    _add_wine_prefix_wow_candidates(nested, add)
+                elif (nested / "pfx" / "drive_c").is_dir():
+                    _add_wine_prefix_wow_candidates(nested / "pfx", add)
+
+    # Bottles prefixes (native + Flatpak)
+    for bottles_root in (
+        home_dir / ".local" / "share" / "bottles" / "bottles",
+        home_dir
+        / ".var"
+        / "app"
+        / "com.usebottles.bottles"
+        / "data"
+        / "bottles"
+        / "bottles",
+    ):
+        for bottle in _safe_sorted_subdirs(bottles_root):
+            _add_wine_prefix_wow_candidates(bottle, add)
+
+    # Steam Proton compatdata (native, ~/.steam, Steam Deck, Flatpak Steam)
+    for compat_root in (
+        home_dir / ".local" / "share" / "Steam" / "steamapps" / "compatdata",
+        home_dir / ".steam" / "steam" / "steamapps" / "compatdata",
+        home_dir / ".steam" / "root" / "steamapps" / "compatdata",
+        home_dir
+        / ".var"
+        / "app"
+        / "com.valvesoftware.Steam"
+        / ".local"
+        / "share"
+        / "Steam"
+        / "steamapps"
+        / "compatdata",
+        home_dir
+        / ".var"
+        / "app"
+        / "com.valvesoftware.Steam"
+        / "data"
+        / "Steam"
+        / "steamapps"
+        / "compatdata",
+    ):
+        for app_dir in _safe_sorted_subdirs(compat_root):
+            pfx = app_dir / "pfx"
+            if (pfx / "drive_c").is_dir():
+                _add_wine_prefix_wow_candidates(pfx, add)
+
+    add(home_dir / "Games" / "World of Warcraft" / "_forever_" / "Interface" / "AddOns")
+    add(home_dir / "World of Warcraft" / "_forever_" / "Interface" / "AddOns")
     return candidates
 
 
 def detect_wow_addons_dir(
     extra_candidates: Optional[Sequence[Path | str]] = None,
+    home: Optional[Path] = None,
+    platform: Optional[str] = None,
 ) -> Optional[Path]:
     """Auto-detect WoW Forever Interface\\AddOns, preferring installs with MerchantMaster."""
     candidates: List[Path] = (
         [Path(c) for c in extra_candidates]
         if extra_candidates is not None
-        else _collect_wow_addons_candidates()
+        else _collect_wow_addons_candidates(home=home, platform=platform)
     )
     existing = [p for p in candidates if p.is_dir()]
     if not existing:
@@ -627,9 +921,12 @@ def normalize_snapshots_out_dir(raw_path: Path | str) -> Path:
     return p
 
 
-def _default_platform_addons_dir() -> Path:
-    if sys.platform == "win32":
+def _default_platform_addons_dir(platform: Optional[str] = None) -> Path:
+    plat = platform if platform is not None else sys.platform
+    if plat == "win32":
         return Path(r"C:\Program Files (x86)\World of Warcraft\_forever_\Interface\AddOns")
+    if plat == "darwin":
+        return Path("/Applications/World of Warcraft/_forever_/Interface/AddOns")
     return Path.home() / "World of Warcraft" / "_forever_" / "Interface" / "AddOns"
 
 

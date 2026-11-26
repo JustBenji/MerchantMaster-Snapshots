@@ -256,6 +256,10 @@ class TestBlizzardPoller(unittest.TestCase):
                 "snapshot_builder.config._read_windows_user_env",
                 return_value="",
             ),
+            mock.patch(
+                "snapshot_builder.config._read_credentials_file",
+                return_value={},
+            ),
         ):
             res = poll_blizzard(house_map={114: "Normal-Horde"})
         self.assertEqual(res["status"], "skipped")
@@ -268,6 +272,7 @@ class TestBlizzardPoller(unittest.TestCase):
         }
         with (
             mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("snapshot_builder.config.sys.platform", "win32"),
             mock.patch(
                 "snapshot_builder.config._read_windows_user_env",
                 side_effect=lambda k: fake_reg.get(k, ""),
@@ -285,6 +290,7 @@ class TestBlizzardPoller(unittest.TestCase):
                 {"BLIZZARD_CLIENT_ID": "env_cid"},
                 clear=True,
             ),
+            mock.patch("snapshot_builder.config.sys.platform", "win32"),
             mock.patch(
                 "snapshot_builder.config._read_windows_user_env",
                 side_effect=lambda k: fake_reg.get(k, ""),
@@ -1722,7 +1728,7 @@ class TestSchedulerAndCLI(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_task_xml(interval_minutes=bad)
             with self.assertRaises(ValueError):
-                install_task(dry_run=True, interval_minutes=bad)
+                install_task(dry_run=True, interval_minutes=bad, platform="win32")
 
         cmd_xml = build_install_command(xml_path=r"C:\Temp\task.xml")
         self.assertEqual(
@@ -1743,14 +1749,16 @@ class TestSchedulerAndCLI(unittest.TestCase):
         )
 
         # Dry-run returns /XML command + XML string without touching live Task Scheduler
-        dry_inst = install_task(dry_run=True, interval_minutes=15)
+        dry_inst = install_task(dry_run=True, interval_minutes=15, platform="win32")
         self.assertTrue(dry_inst["ok"] and dry_inst["dry_run"])
+        self.assertEqual(dry_inst["backend"], "schtasks")
         self.assertEqual(dry_inst["command"][:5], ["schtasks", "/Create", "/TN", "MerchantMaster-SnapshotSync", "/XML"])
         self.assertIn("<Interval>PT15M</Interval>", dry_inst["xml"])
-        dry_inst_60 = install_task(dry_run=True, interval_minutes=60)
+        dry_inst_60 = install_task(dry_run=True, interval_minutes=60, platform="win32")
         self.assertIn("<Interval>PT1H</Interval>", dry_inst_60["xml"])
-        dry_uninst = uninstall_task(dry_run=True)
+        dry_uninst = uninstall_task(dry_run=True, platform="win32")
         self.assertTrue(dry_uninst["ok"] and dry_uninst["dry_run"])
+        self.assertEqual(dry_uninst["backend"], "schtasks")
 
         # Mocked live install writes UTF-16 temp XML, passes /XML to schtasks, then deletes temp XML
         captured: dict[str, object] = {}
@@ -1763,7 +1771,7 @@ class TestSchedulerAndCLI(unittest.TestCase):
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="SUCCESS", stderr="")
 
         with mock.patch("snapshot_builder.scheduler.subprocess.run", side_effect=fake_run):
-            live_res = install_task(dry_run=False, interval_minutes=15)
+            live_res = install_task(dry_run=False, interval_minutes=15, platform="win32")
         self.assertTrue(live_res["ok"])
         self.assertTrue(captured["existed_during_call"])
         self.assertFalse(captured["path"].exists())  # cleaned up immediately!
@@ -1791,8 +1799,9 @@ class TestSchedulerAndCLI(unittest.TestCase):
             stderr="",
         )
         with mock.patch("snapshot_builder.scheduler.subprocess.run", return_value=fake_ok):
-            st = task_status()
+            st = task_status(platform="win32")
         self.assertTrue(st["ok"] and st["installed"] and st["enabled"])
+        self.assertEqual(st["backend"], "schtasks")
         self.assertEqual(st["status"], "Ready")
         self.assertEqual(st["next_run_time"], "11/22/2026 1:00:00 AM")
         self.assertEqual(st["repeat_every"], "0 Hour(s), 15 Minute(s)")
@@ -1804,7 +1813,7 @@ class TestSchedulerAndCLI(unittest.TestCase):
             stderr="ERROR: The system cannot find the file specified.",
         )
         with mock.patch("snapshot_builder.scheduler.subprocess.run", return_value=fake_missing):
-            st_missing = task_status()
+            st_missing = task_status(platform="win32")
         self.assertFalse(st_missing["ok"])
         self.assertFalse(st_missing["installed"])
         self.assertFalse(st_missing["enabled"])
@@ -1812,7 +1821,11 @@ class TestSchedulerAndCLI(unittest.TestCase):
         # CLI --every-minutes dry-run + invalid values
         out_buf = io.StringIO()
         err_buf = io.StringIO()
-        with mock.patch("sys.stdout", out_buf), mock.patch("sys.stderr", err_buf):
+        with (
+            mock.patch("snapshot_builder.scheduler.sys.platform", "win32"),
+            mock.patch("sys.stdout", out_buf),
+            mock.patch("sys.stderr", err_buf),
+        ):
             rc_15 = cli_main(["install-task", "--every-minutes", "15", "--dry-run"])
             rc_60 = cli_main(["install-task", "--every-minutes", "60", "--dry-run"])
             rc_bad0 = cli_main(["install-task", "--every-minutes", "0", "--dry-run"])
