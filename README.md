@@ -1,12 +1,23 @@
-# MerchantMaster Snapshots (V2)
+# MerchantMasterSync (by MerchantMaster)
 
-**Optional background price-history helper for [MerchantMaster](https://github.com/JustBenji/MerchantMaster) (World of Warcraft Forever `16001`).**
+**1-click automatic price-history & 7x24 heatmap sync companion for [MerchantMaster](https://github.com/JustBenji/MerchantMaster) (World of Warcraft Forever `16001`).**
 
-MerchantMaster works 100% on its own from live in-game Auction House scans. This optional helper runs quietly as an **OS-scheduled background Python script** (not an in-game WoW addon) on **Windows, Linux / Steam Deck, and macOS** using plain Python 3.11+ (stdlib-only, zero third-party packages) to keep 30 days of Auction House history, best buy/sell hours, top price listings, and 7-day sales speed up to date inside `_forever_/Interface/AddOns/MerchantMaster_Snapshots/SnapshotData.lua`.
+Download the small standalone **`MerchantMasterSync`** tray app for **Windows, Linux / Steam Deck, or macOS** — no Python, no API keys, and no terminal commands required.
 
 ---
 
-## SnapshotMaker V2 Sync Modes
+## Easiest Option: Portable Desktop App (No Install Script Needed)
+
+1. Download **`MerchantMasterSync`** from [GitHub Releases](https://github.com/JustBenji/MerchantMaster-Snapshots/releases/latest):
+   - **Windows:** `MerchantMasterSync-Windows.exe`
+   - **Linux / Steam Deck:** `MerchantMasterSync-Linux` (`chmod +x MerchantMasterSync-Linux` and double-click)
+   - **macOS:** `MerchantMasterSync-macOS.zip`
+2. Double-click to launch. It finds your WoW `_forever_` folder automatically (or lets you pick it in one click), checks GitHub every 15 minutes with `< 1 KB` ultra-light conditional checks (skipping disk writes when nothing changed), and turns **green (`In Sync`)** in your system tray.
+3. Open WoW or type `/reload` to load the newest auction prices.
+
+---
+
+## SnapshotMaker V2 Sync Modes (Under the Hood)
 
 Choose how you want to keep your local SQLite database and `SnapshotData.lua` updated:
 

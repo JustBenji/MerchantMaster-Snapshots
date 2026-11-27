@@ -1104,6 +1104,137 @@ class TestSetupGuiV2(unittest.TestCase):
             fail_line = format_post_sync_summary(1, db_path, out_dir)
             self.assertIn("FAILED (exit=1)", fail_line)
 
+    def test_super_light_304_skip_self_heal_and_publisher_noop(self) -> None:
+        from snapshot_builder.github_sync import pull_from_github, publish_to_github
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pub_db_path = tmp_path / "pub.sqlite3"
+            con_db_path = tmp_path / "con.sqlite3"
+            out_dir = tmp_path / "MerchantMaster_Snapshots"
+            stage_dir = tmp_path / "stage"
+            cat_file = tmp_path / "Data_Recipes.lua"
+            cat_file.write_text('\tI(13468, "Black Lotus", 0)\n', encoding="utf-8")
+
+            t0 = _utc_ts(2026, 11, 27, 10, 0)
+            with SnapshotDB(pub_db_path) as pub_db:
+                pub_db.ingest_snapshot(
+                    "Normal-Horde",
+                    "blizzard",
+                    _utc_ts(2026, 11, 27, 9, 15),
+                    [{"item_id": 13468, "min_buyout": 82000, "market_value": 85000, "qty": 10, "num_auctions": 4}],
+                    tz=timezone.utc,
+                    include_depth=True,
+                )
+                lua_src = tmp_path / "fake_export.lua"
+                lua_src.write_bytes(b"-- snap v1\n")
+
+                fake_client = _FakeReleaseApiClient()
+                p1 = publish_to_github(
+                    db=pub_db,
+                    repo=DEFAULT_GITHUB_REPO,
+                    tag=DEFAULT_GITHUB_TAG,
+                    stage_dir=stage_dir,
+                    lua_path=lua_src,
+                    now_ts=t0,
+                    api_client=fake_client,
+                )
+                self.assertGreater(len(p1["uploaded"]), 0)
+
+                # Even at a later now_ts + regenerated lua mtime, unchanged DB skips ALL uploads (preserves ETag)
+                lua_src.write_bytes(b"-- snap v1 with newer timestamp\n")
+                p2 = publish_to_github(
+                    db=pub_db,
+                    repo=DEFAULT_GITHUB_REPO,
+                    tag=DEFAULT_GITHUB_TAG,
+                    stage_dir=stage_dir,
+                    lua_path=lua_src,
+                    now_ts=t0 + 900,
+                    api_client=fake_client,
+                )
+                self.assertEqual(p2["uploaded"], [])
+                self.assertEqual(p2["bytes_uploaded"], 0)
+
+            manifest_url = f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/{DEFAULT_GITHUB_TAG}/{MANIFEST_FILENAME}"
+            seen_if_none_match: list[Optional[str]] = []
+            cond_mode = {"return_304": False}
+
+            def mock_cond(url: str, etag=None, last_modified=None, timeout=60.0):
+                if url == manifest_url:
+                    seen_if_none_match.append(etag)
+                    if cond_mode["return_304"] and etag == '"etag-v1"':
+                        return None, last_modified, etag, True
+                    return (stage_dir / MANIFEST_FILENAME).read_bytes(), "Fri, 27 Nov 2026 10:00:00 GMT", '"etag-v1"', False
+                fname = url.rsplit("/", 1)[-1]
+                return (stage_dir / fname).read_bytes(), None, None, False
+
+            with mock.patch("snapshot_builder.github_sync._http_get_conditional", side_effect=mock_cond):
+                with SnapshotDB(con_db_path) as con_db:
+                    r1 = pull_from_github(
+                        db=con_db,
+                        repo=DEFAULT_GITHUB_REPO,
+                        tag=DEFAULT_GITHUB_TAG,
+                        out_dir=out_dir,
+                        catalog_path=cat_file,
+                    )
+                    self.assertFalse(r1["not_modified"])
+                    self.assertFalse(r1["export_skipped"])
+                    snap_file = out_dir / "SnapshotData.lua"
+                    self.assertTrue(snap_file.is_file())
+                    snap_file.write_bytes(snap_file.read_bytes())
+                    old_mtime_ns = snap_file.stat().st_mtime_ns
+
+                    # 2. HTTP 304 Not Modified returns immediately with zero disk write
+                    cond_mode["return_304"] = True
+                    r2 = pull_from_github(
+                        db=con_db,
+                        repo=DEFAULT_GITHUB_REPO,
+                        tag=DEFAULT_GITHUB_TAG,
+                        out_dir=out_dir,
+                        catalog_path=cat_file,
+                    )
+                    self.assertTrue(r2["not_modified"])
+                    self.assertTrue(r2["export_skipped"])
+                    self.assertEqual(r2["bytes_downloaded"], 0)
+                    self.assertEqual(seen_if_none_match[-1], '"etag-v1"')
+                    self.assertEqual(snap_file.stat().st_mtime_ns, old_mtime_ns)
+
+                    # 3. Deleting SnapshotData.lua triggers self-heal even when conditional check returns 304
+                    snap_file.unlink()
+                    r3 = pull_from_github(
+                        db=con_db,
+                        repo=DEFAULT_GITHUB_REPO,
+                        tag=DEFAULT_GITHUB_TAG,
+                        out_dir=out_dir,
+                        catalog_path=cat_file,
+                    )
+                    self.assertFalse(r3["export_skipped"])
+                    self.assertTrue(snap_file.is_file())
+
+                    # 4. 200 OK with unchanged SHAs still skips rewriting SnapshotData.lua unless force=True
+                    cond_mode["return_304"] = False
+                    old_mtime_ns2 = snap_file.stat().st_mtime_ns
+                    r4 = pull_from_github(
+                        db=con_db,
+                        repo=DEFAULT_GITHUB_REPO,
+                        tag=DEFAULT_GITHUB_TAG,
+                        out_dir=out_dir,
+                        catalog_path=cat_file,
+                    )
+                    self.assertTrue(r4["export_skipped"])
+                    self.assertEqual(snap_file.stat().st_mtime_ns, old_mtime_ns2)
+
+                    r5 = pull_from_github(
+                        db=con_db,
+                        repo=DEFAULT_GITHUB_REPO,
+                        tag=DEFAULT_GITHUB_TAG,
+                        out_dir=out_dir,
+                        catalog_path=cat_file,
+                        force=True,
+                    )
+                    self.assertFalse(r5["export_skipped"])
+
+
 
 if __name__ == "__main__":
     unittest.main()

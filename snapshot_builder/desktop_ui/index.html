@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MerchantMasterSync</title>
+<style>
+  :root {
+    --bg: #111215;
+    --card: rgba(28, 29, 35, 0.88);
+    --card-inner: rgba(255, 255, 255, 0.04);
+    --border: rgba(255, 255, 255, 0.085);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --text: rgba(255, 255, 255, 0.94);
+    --text-sec: rgba(235, 235, 245, 0.62);
+    --text-muted: rgba(235, 235, 245, 0.42);
+    --green: #30d158;
+    --blue: #0a84ff;
+    --amber: #ff9f0a;
+    --red: #ff453a;
+    --r-lg: 16px;
+    --r-md: 11px;
+    --tnum: "tabular-nums";
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    transition: background 450ms ease;
+    background: radial-gradient(360px 240px at 50% 8%, rgba(48, 209, 88, 0.11), transparent 72%);
+  }
+  body[data-status="setup"] .backdrop {
+    background: radial-gradient(360px 240px at 50% 8%, rgba(255, 159, 10, 0.12), transparent 72%);
+  }
+  body[data-status="syncing"] .backdrop {
+    background: radial-gradient(360px 240px at 50% 8%, rgba(10, 132, 255, 0.14), transparent 72%);
+  }
+  body[data-status="error"] .backdrop {
+    background: radial-gradient(360px 240px at 50% 8%, rgba(255, 69, 58, 0.12), transparent 72%);
+  }
+
+  .shell {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    width: 100%;
+    max-width: 100%;
+    padding: 16px 16px 12px;
+    height: 100%;
+  }
+
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 4px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+
+  .brand-mark {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    background: linear-gradient(145deg, #22352c 0%, #141c18 100%);
+    border: 1px solid rgba(48, 209, 88, 0.35);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--green);
+    letter-spacing: -0.02em;
+  }
+
+  .brand-title {
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+
+  .header-tag {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-muted);
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 3px 9px;
+  }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.07),
+      0 12px 30px rgba(0, 0, 0, 0.36);
+  }
+
+  .hero {
+    padding: 22px 20px 18px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+  }
+
+  .orb-wrap {
+    position: relative;
+    width: 44px;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 12px;
+  }
+
+  .orb-halo {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: rgba(48, 209, 88, 0.18);
+    transition: background 280ms ease;
+  }
+  body[data-status="setup"] .orb-halo { background: rgba(255, 159, 10, 0.20); }
+  body[data-status="syncing"] .orb-halo { background: rgba(10, 132, 255, 0.22); }
+  body[data-status="error"] .orb-halo { background: rgba(255, 69, 58, 0.20); }
+
+  .orb-dot {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 14px rgba(48, 209, 88, 0.72), inset 0 1px 2px rgba(255, 255, 255, 0.45);
+    transition: background 280ms ease, box-shadow 280ms ease;
+  }
+  body[data-status="setup"] .orb-dot {
+    background: var(--amber);
+    box-shadow: 0 0 14px rgba(255, 159, 10, 0.70), inset 0 1px 2px rgba(255, 255, 255, 0.45);
+  }
+  body[data-status="syncing"] .orb-dot {
+    background: var(--blue);
+    box-shadow: 0 0 14px rgba(10, 132, 255, 0.75), inset 0 1px 2px rgba(255, 255, 255, 0.45);
+    animation: pulse-orb 1.2s ease-in-out infinite;
+  }
+  body[data-status="error"] .orb-dot {
+    background: var(--red);
+    box-shadow: 0 0 14px rgba(255, 69, 58, 0.70), inset 0 1px 2px rgba(255, 255, 255, 0.45);
+  }
+
+  @keyframes pulse-orb {
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50% { transform: scale(1.16); opacity: 0.78; }
+  }
+
+  .status-title {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    line-height: 1.2;
+  }
+
+  .status-sub {
+    margin: 6px 0 0;
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: var(--text-sec);
+    max-width: 320px;
+  }
+
+  .progress-track {
+    width: 200px;
+    height: 3px;
+    margin-top: 12px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+    display: none;
+  }
+  body[data-status="syncing"] .progress-track {
+    display: block;
+  }
+
+  .progress-bar {
+    width: 45%;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--blue);
+    animation: slide-bar 1.1s ease-in-out infinite;
+  }
+
+  @keyframes slide-bar {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(260%); }
+  }
+
+  .primary-btn {
+    margin-top: 16px;
+    height: 38px;
+    min-width: 184px;
+    padding: 0 22px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--blue);
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    cursor: pointer;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 4px 14px rgba(10, 132, 255, 0.34);
+    transition: transform 100ms ease, filter 120ms ease, opacity 120ms ease;
+  }
+  .primary-btn:hover:not(:disabled) { filter: brightness(1.08); }
+  .primary-btn:active:not(:disabled) { transform: scale(0.98); }
+  .primary-btn:disabled { opacity: 0.55; cursor: default; }
+  .primary-btn:focus-visible, .mini-btn:focus-visible, .switch:focus-visible, .details-btn:focus-visible {
+    outline: 2px solid var(--blue);
+    outline-offset: 2px;
+  }
+
+  .hero-hint {
+    margin: 10px 0 0;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .rows-card {
+    padding: 4px 14px;
+  }
+
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  .row:last-child { border-bottom: 0; }
+
+  .row-left {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .row-label {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text);
+  }
+
+  .row-sub {
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--text-sec);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mini-btn {
+    border: 1px solid var(--border-strong);
+    background: rgba(255, 255, 255, 0.07);
+    color: var(--text);
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 5px 12px;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 120ms ease;
+  }
+  .mini-btn:hover { background: rgba(255, 255, 255, 0.13); }
+
+  .switch {
+    position: relative;
+    width: 38px;
+    height: 22px;
+    border: 0;
+    border-radius: 999px;
+    background: rgba(120, 120, 128, 0.42);
+    cursor: pointer;
+    padding: 0;
+    flex-shrink: 0;
+    transition: background 180ms ease;
+  }
+  .switch[aria-checked="true"] {
+    background: var(--green);
+  }
+  .switch-knob {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+    transition: transform 180ms ease;
+  }
+  .switch[aria-checked="true"] .switch-knob {
+    transform: translateX(16px);
+  }
+
+  .footer {
+    margin-top: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .footer-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 4px;
+  }
+
+  .details-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 4px 2px;
+  }
+  .details-btn:hover { color: var(--text-sec); }
+
+  .footer-right {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .details-panel {
+    display: none;
+    padding: 10px 14px;
+    border-radius: var(--r-md);
+    background: var(--card-inner);
+    border: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--text-sec);
+  }
+  .details-panel.open {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .details-stats {
+    line-height: 1.45;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .orb-dot, .progress-bar { animation: none; }
+    * { transition: none !important; }
+  }
+</style>
+</head>
+<body data-status="insync">
+  <div class="backdrop"></div>
+  <main class="shell">
+    <header class="header">
+      <div class="brand">
+        <div class="brand-mark">M</div>
+        <span class="brand-title">MerchantMasterSync</span>
+      </div>
+      <span class="header-tag" id="badgeVersion">WoW Forever</span>
+    </header>
+
+    <section class="card hero" aria-live="polite">
+      <div class="orb-wrap">
+        <div class="orb-halo"></div>
+        <div class="orb-dot"></div>
+      </div>
+      <h1 class="status-title" id="statusTitle">In Sync</h1>
+      <p class="status-sub" id="statusSub">12 EU Realms · Updated just now</p>
+      <div class="progress-track"><div class="progress-bar"></div></div>
+      <button class="primary-btn" id="primaryBtn" type="button">Sync Now</button>
+      <p class="hero-hint" id="heroHint">Open WoW or type /reload to load your latest prices.</p>
+    </section>
+
+    <section class="card rows-card">
+      <div class="row">
+        <div class="row-left">
+          <div class="row-label">WoW AddOns Folder</div>
+          <div class="row-sub" id="wowPathLabel">Not selected yet</div>
+        </div>
+        <button class="mini-btn" id="changeFolderBtn" type="button">Change</button>
+      </div>
+      <div class="row">
+        <div class="row-left">
+          <div class="row-label">Auto-Sync</div>
+          <div class="row-sub" id="autoSyncSub">Every 15 min · Ultra-light check</div>
+        </div>
+        <button class="switch" id="autoSyncSwitch" type="button" role="switch" aria-checked="true" aria-label="Auto-Sync">
+          <span class="switch-knob"></span>
+        </button>
+      </div>
+      <div class="row">
+        <div class="row-left">
+          <div class="row-label">Start on Login</div>
+          <div class="row-sub">Runs quietly in your system tray</div>
+        </div>
+        <button class="switch" id="autostartSwitch" type="button" role="switch" aria-checked="false" aria-label="Start on Login">
+          <span class="switch-knob"></span>
+        </button>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <div class="details-panel" id="detailsPanel">
+        <div class="details-stats" id="detailsStats">Synced file: —</div>
+        <button class="mini-btn" id="rebuildBtn" type="button">Rebuild</button>
+      </div>
+      <div class="footer-bar">
+        <button class="details-btn" id="detailsBtn" type="button">Details ▸</button>
+        <span class="footer-right" id="nextCheckLabel">Next check in 15m</span>
+      </div>
+    </footer>
+  </main>
+
+<script>
+(function() {
+  const $ = (id) => document.getElementById(id);
+  let currentState = null;
+
+  function applyPreviewMode(mode) {
+    const samples = {
+      insync: {
+        status: "in_sync",
+        title: "In Sync",
+        subtitle: "Checked 1m ago · 12 EU Realms · Latest auction hour ready",
+        hint: "Open WoW or type /reload to load your latest prices.",
+        primary_label: "Sync Now",
+        primary_action: "sync",
+        busy: false,
+        wow_display: "...\\_forever_\\Interface\\AddOns",
+        auto_sync: true,
+        autostart: true,
+        details_text: "Synced data: 8.39 MB · 12 EU Realms · Last pull: 0 KB (nothing new)",
+        next_check_label: "Next check in 14m",
+        version_label: "v2.1.0",
+      },
+      setup: {
+        status: "setup",
+        title: "Choose WoW Folder",
+        subtitle: "Pick your World of Warcraft _forever_ folder to enable automatic sync.",
+        hint: "One click — no API keys or terminal needed.",
+        primary_label: "Choose WoW Folder",
+        primary_action: "choose_folder",
+        busy: false,
+        wow_display: "Not found automatically",
+        auto_sync: true,
+        autostart: false,
+        details_text: "No data synced yet",
+        next_check_label: "Waiting for WoW folder",
+        version_label: "v2.1.0",
+      },
+      syncing: {
+        status: "syncing",
+        title: "Syncing...",
+        subtitle: "Checking GitHub for the latest auction hour...",
+        hint: "Usually finishes in a couple of seconds.",
+        primary_label: "Syncing...",
+        primary_action: "sync",
+        busy: true,
+        wow_display: "...\\_forever_\\Interface\\AddOns",
+        auto_sync: true,
+        autostart: true,
+        details_text: "Synced data: 8.39 MB · Checking...",
+        next_check_label: "Checking now",
+        version_label: "v2.1.0",
+      }
+    };
+    return samples[mode] || null;
+  }
+
+  function renderState(st) {
+    if (!st) return;
+    currentState = st;
+    const statusMap = {
+      in_sync: "insync",
+      setup: "setup",
+      syncing: "syncing",
+      error: "error",
+    };
+    document.body.setAttribute("data-status", statusMap[st.status] || "insync");
+    $("statusTitle").textContent = st.title || "MerchantMasterSync";
+    $("statusSub").textContent = st.subtitle || "";
+    $("heroHint").textContent = st.hint || "";
+    $("primaryBtn").textContent = st.primary_label || "Sync Now";
+    $("primaryBtn").disabled = !!st.busy;
+    $("changeFolderBtn").disabled = !!st.busy;
+    $("rebuildBtn").disabled = !!st.busy;
+    $("wowPathLabel").textContent = st.wow_display || "Not selected yet";
+    $("autoSyncSwitch").setAttribute("aria-checked", st.auto_sync ? "true" : "false");
+    $("autostartSwitch").setAttribute("aria-checked", st.autostart ? "true" : "false");
+    $("autoSyncSub").textContent = st.auto_sync
+      ? "Every 15 min · Ultra-light check"
+      : "Paused · Manual sync only";
+    $("detailsStats").textContent = st.details_text || "Synced data: —";
+    $("nextCheckLabel").textContent = st.next_check_label || "";
+    if (st.version_label) $("badgeVersion").textContent = st.version_label;
+  }
+
+  window.__mmRenderState = renderState;
+
+  async function callApi(method, arg) {
+    if (!(window.pywebview && window.pywebview.api && window.pywebview.api[method])) return;
+    const res = arg === undefined
+      ? await window.pywebview.api[method]()
+      : await window.pywebview.api[method](arg);
+    if (res) renderState(res);
+  }
+
+  $("primaryBtn").addEventListener("click", () => {
+    if (currentState && currentState.primary_action === "choose_folder") {
+      callApi("choose_wow_folder");
+    } else {
+      callApi("sync_now");
+    }
+  });
+  $("changeFolderBtn").addEventListener("click", () => callApi("choose_wow_folder"));
+  $("autoSyncSwitch").addEventListener("click", () => callApi("toggle_auto_sync"));
+  $("autostartSwitch").addEventListener("click", () => callApi("toggle_autostart"));
+  $("rebuildBtn").addEventListener("click", () => callApi("force_rebuild"));
+  $("detailsBtn").addEventListener("click", () => {
+    const panel = $("detailsPanel");
+    const open = !panel.classList.contains("open");
+    panel.classList.toggle("open", open);
+    $("detailsBtn").textContent = open ? "Details ▾" : "Details ▸";
+  });
+
+  const params = new URLSearchParams(window.location.search);
+  const preview = params.get("preview");
+  if (preview) {
+    const sample = applyPreviewMode(preview);
+    if (sample) renderState(sample);
+    return;
+  }
+
+  window.addEventListener("pywebviewready", () => {
+    callApi("get_state");
+  });
+  setInterval(() => {
+    if (window.pywebview && window.pywebview.api) {
+      callApi("get_state");
+    }
+  }, 5000);
+})();
+</script>
+</body>
+</html>

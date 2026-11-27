@@ -1,0 +1,105 @@
+name: Desktop App Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+jobs:
+  test-first:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Lua 5.1
+        run: sudo apt-get update && sudo apt-get install -y lua5.1
+
+      - name: Run unit tests
+        run: python -B -m unittest discover -s snapshot_builder/tests -v
+
+  build-desktop:
+    needs: test-first
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: MerchantMasterSync-Windows.exe
+            archive_kind: exe
+          - os: ubuntu-latest
+            artifact_name: MerchantMasterSync-Linux
+            archive_kind: bin
+          - os: macos-latest
+            artifact_name: MerchantMasterSync-macOS.zip
+            archive_kind: mac_zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Linux GTK/AppIndicator deps for WebView + Tray
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config gcc libgirepository1.0-dev libcairo2-dev libgtk-3-dev gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gir1.2-ayatanaappindicator3-0.1
+
+      - name: Install desktop & PyInstaller build deps
+        run: |
+          python -m pip install --upgrade pip
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            python -m pip install pycairo "PyGObject>=3.48,<3.52"
+          fi
+          python -m pip install ".[desktop]" pyinstaller
+
+      - name: Build portable MerchantMasterSync binary
+        run: |
+          python build_desktop_app.py --out-dir dist_release --artifact-name "${{ matrix.artifact_name }}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist_release/${{ matrix.artifact_name }}
+
+  publish-release:
+    needs: build-desktop
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built desktop binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+
+      - name: Collect flat release asset list
+        run: |
+          mkdir -p flat_assets
+          find release_assets -type f -exec cp {} flat_assets/ \;
+          ls -lh flat_assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" flat_assets/* --clobber
+          else
+            gh release create "$TAG" flat_assets/* --title "MerchantMasterSync $TAG" --generate-notes
+          fi

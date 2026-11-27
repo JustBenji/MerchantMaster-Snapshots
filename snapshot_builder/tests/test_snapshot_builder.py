@@ -1663,6 +1663,23 @@ print("LUA51_VEL_OBS_OK")
 
 
 class TestSchedulerAndCLI(unittest.TestCase):
+    def setUp(self) -> None:
+        self._env_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._env_tmp.cleanup)
+        base = Path(self._env_tmp.name)
+        env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "MERCHANTMASTER_DATA_DIR": str(base / "data"),
+                "MERCHANTMASTER_RUNNER_CONFIG": str(base / "data" / "runner_config.json"),
+                "MERCHANTMASTER_CREDENTIALS_FILE": str(base / "data" / "credentials.env"),
+                "MERCHANTMASTER_ADDONS_DIR": str(base / "AddOns"),
+            },
+            clear=False,
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
     def test_scheduler_xml_commands_and_all_24x7_settings(self) -> None:
         self.assertEqual(format_iso_interval(15), "PT15M")
         self.assertEqual(format_iso_interval(60), "PT1H")

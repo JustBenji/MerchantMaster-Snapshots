@@ -4,11 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "merchantmaster-snapshots"
-version = "2.0.0"
+version = "2.1.0"
 description = "Local hourly AH snapshots and 7x24 heatmap builder for MerchantMaster"
 readme = "README.md"
 authors = [{ name = "JustBenji" }]
 requires-python = ">=3.11"
+
+[project.optional-dependencies]
+desktop = ["pywebview>=5.0", "pystray>=0.19", "Pillow>=10.0"]
 
 [project.urls]
 Homepage = "https://github.com/JustBenji/MerchantMaster-Snapshots"
@@ -18,7 +21,11 @@ MainAddon = "https://github.com/JustBenji/MerchantMaster"
 
 [project.scripts]
 mm-snapshots = "snapshot_builder.__main__:main"
+merchantmastersync = "snapshot_builder.desktop_app:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["snapshot_builder*"]
+
+[tool.setuptools.package-data]
+snapshot_builder = ["desktop_ui/*"]

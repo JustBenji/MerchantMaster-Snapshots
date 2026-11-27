@@ -346,7 +346,12 @@ def _print_github_pull_summary(
     pruned = int(res.get("pruned_rows") or 0)
     already = int(plan.get("already_synced_count") or 0)
 
-    if plan.get("up_to_date"):
+    if res.get("not_modified"):
+        _emit(
+            f"[github-pull] {repo}@{tag}: up to date "
+            f"(304 Not Modified, {already} package(s) already synced, {dl_human} downloaded)"
+        )
+    elif plan.get("up_to_date"):
         _emit(
             f"[github-pull] {repo}@{tag}: up to date "
             f"({already} package(s) already synced, {dl_human} downloaded)"
@@ -365,7 +370,9 @@ def _print_github_pull_summary(
             _emit(f"  caught up hours ({len(hour_labels)}): {', '.join(hour_labels)}")
     if pruned > 0:
         _emit(f"[prune] deleted {pruned:,} expired rows")
-    if res.get("export_path"):
+    if res.get("export_skipped"):
+        _emit(f"[export] skipped ({res.get('export_path') or 'SnapshotData.lua'} already up to date)")
+    elif res.get("export_path"):
         exp_human = format_bytes_decimal(int(res.get("export_bytes") or 0))
         _emit(f"[export] {res['export_path']} ({exp_human})")
 

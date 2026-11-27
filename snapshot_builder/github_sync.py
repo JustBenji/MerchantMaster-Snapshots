@@ -181,17 +181,49 @@ def _parse_utc_day(day_str: str) -> datetime:
     return datetime.strptime(day_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
 
 
+def _http_get_conditional(
+    url: str,
+    etag: Optional[str] = None,
+    last_modified: Optional[str] = None,
+    timeout: float = _HTTP_TIMEOUT_S,
+) -> Tuple[Optional[bytes], Optional[str], Optional[str], bool]:
+    """Fetch URL with conditional headers; returns (body, last_modified, etag, not_modified)."""
+    hdrs = {
+        "User-Agent": _USER_AGENT,
+        "Accept": "application/octet-stream, application/json, */*",
+    }
+    if etag:
+        hdrs["If-None-Match"] = str(etag)
+    if last_modified:
+        hdrs["If-Modified-Since"] = str(last_modified)
+    req = urllib.request.Request(url, method="GET", headers=hdrs)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+            resp_lm = resp.headers.get("Last-Modified")
+            resp_etag = resp.headers.get("ETag")
+            return body, resp_lm, resp_etag, False
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304:
+            return None, last_modified, etag, True
+        raise
+
+
 def _http_get_bytes(url: str, timeout: float = _HTTP_TIMEOUT_S) -> bytes:
-    req = urllib.request.Request(
-        url,
-        method="GET",
-        headers={
-            "User-Agent": _USER_AGENT,
-            "Accept": "application/octet-stream, application/json, */*",
-        },
+    body, _, _, _ = _http_get_conditional(url, timeout=timeout)
+    return body if body is not None else b""
+
+
+def _companion_addon_present(out_dir: Optional[Path | str]) -> bool:
+    """Return True only when all 3 companion addon files exist on disk."""
+    if out_dir is None:
+        return False
+    p = Path(out_dir)
+    return (
+        (p / "SnapshotData.lua").is_file()
+        and (p / "MerchantMaster_Snapshots.lua").is_file()
+        and (p / "MerchantMaster_Snapshots.toc").is_file()
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
 
 
 def _sanitize_token(text: str, token: Optional[str]) -> str:
@@ -498,6 +530,9 @@ def pull_from_github(
     ret_days = max(1, int(retention_days))
 
     local_root = Path(local_dir).resolve() if local_dir is not None else None
+    manifest_url = f"https://github.com/{clean_repo}/releases/download/{clean_tag}/{MANIFEST_FILENAME}"
+    cond_lm: Optional[str] = None
+    cond_etag: Optional[str] = None
 
     def _fetch_asset(filename: str) -> bytes:
         fname = validate_asset_filename(filename)
@@ -513,7 +548,62 @@ def pull_from_github(
             return fetcher(url)
         return _http_get_bytes(url)
 
-    manifest_raw = _fetch_asset(MANIFEST_FILENAME)
+    synced_before = db.get_synced_github_packages()
+    use_conditional = (local_root is None and fetcher is None and not force and bool(synced_before))
+    if use_conditional:
+        cached_http = db.get_http_cache(manifest_url)
+        cached_etag = (cached_http or {}).get("etag")
+        cached_lm = (cached_http or {}).get("last_modified")
+        manifest_raw, cond_lm, cond_etag, not_modified = _http_get_conditional(
+            manifest_url,
+            etag=cached_etag,
+            last_modified=cached_lm,
+        )
+        if not_modified:
+            addon_ready = True if (check_only or out_dir is None) else _companion_addon_present(out_dir)
+            if addon_ready:
+                already_cnt = len(synced_before)
+                zero_human = format_bytes_decimal(0)
+                return {
+                    "ok": True,
+                    "not_modified": True,
+                    "check_only": check_only,
+                    "repo": clean_repo,
+                    "tag": clean_tag,
+                    "plan": {
+                        "missing_days": [],
+                        "missing_hours": [],
+                        "need_meta": False,
+                        "meta_latest": None,
+                        "total_bytes": 0,
+                        "total_bytes_human": zero_human,
+                        "already_synced_count": already_cnt,
+                        "up_to_date": True,
+                        "summary_text": (
+                            f"Up to date ({already_cnt} package(s) already synced, "
+                            f"{zero_human} to download)."
+                        ),
+                    },
+                    "packages_downloaded": 0,
+                    "rows_ingested": 0,
+                    "bytes_downloaded": 0,
+                    "bytes_human": zero_human,
+                    "pruned_rows": 0,
+                    "pruned_packages": 0,
+                    "affected_economies": [],
+                    "export_bytes": 0,
+                    "export_bytes_human": zero_human,
+                    "export_skipped": True,
+                    "export_path": str(Path(out_dir) / "SnapshotData.lua") if out_dir is not None else None,
+                }
+            # Companion folder missing on disk: fetch manifest unconditionally to self-heal export.
+            manifest_raw, cond_lm, cond_etag, _ = _http_get_conditional(manifest_url)
+    elif local_root is None and fetcher is None:
+        manifest_raw, cond_lm, cond_etag, _ = _http_get_conditional(manifest_url)
+    else:
+        manifest_raw = _fetch_asset(MANIFEST_FILENAME)
+
+    assert manifest_raw is not None
     try:
         manifest = json.loads(manifest_raw.decode("utf-8"))
     except Exception as exc:
@@ -526,6 +616,7 @@ def pull_from_github(
     if check_only:
         return {
             "ok": True,
+            "not_modified": False,
             "check_only": True,
             "repo": clean_repo,
             "tag": clean_tag,
@@ -539,6 +630,7 @@ def pull_from_github(
             "affected_economies": [],
             "export_bytes": 0,
             "export_bytes_human": format_bytes_decimal(0),
+            "export_skipped": True,
             "export_path": None,
         }
 
@@ -689,22 +781,37 @@ def pull_from_github(
 
     export_bytes = 0
     export_path: Optional[str] = None
+    export_skipped = False
     if out_dir is not None:
-        exp = export_snapshot_lua(
-            db=db,
-            out_dir=Path(out_dir),
-            catalog_path=catalog_path,
-            retention_days=ret_days,
-            max_export_bytes=int(max_export_bytes),
-            now_ts=ref_ts,
-            system_overrides={"sourceMode": "github"},
-            strict_catalog=strict_catalog,
+        needs_export = bool(
+            packages_downloaded > 0
+            or pruned_rows > 0
+            or force
+            or not _companion_addon_present(out_dir)
         )
-        export_bytes = int(exp.get("bytes", 0) or 0)
-        export_path = str(exp.get("path") or "") or None
+        if needs_export:
+            exp = export_snapshot_lua(
+                db=db,
+                out_dir=Path(out_dir),
+                catalog_path=catalog_path,
+                retention_days=ret_days,
+                max_export_bytes=int(max_export_bytes),
+                now_ts=ref_ts,
+                system_overrides={"sourceMode": "github"},
+                strict_catalog=strict_catalog,
+            )
+            export_bytes = int(exp.get("bytes", 0) or 0)
+            export_path = str(exp.get("path") or "") or None
+        else:
+            export_skipped = True
+            export_path = str(Path(out_dir) / "SnapshotData.lua")
+
+    if local_root is None and fetcher is None and (cond_etag or cond_lm):
+        db.set_http_cache(manifest_url, cond_lm, cond_etag)
 
     return {
         "ok": True,
+        "not_modified": False,
         "check_only": False,
         "repo": clean_repo,
         "tag": clean_tag,
@@ -718,6 +825,7 @@ def pull_from_github(
         "affected_economies": sorted(affected_economies),
         "export_bytes": export_bytes,
         "export_bytes_human": format_bytes_decimal(export_bytes),
+        "export_skipped": export_skipped,
         "export_path": export_path,
     }
 
@@ -1024,6 +1132,45 @@ def publish_to_github(
         skipped_unchanged: List[str] = []
         deleted_remote: List[str] = []
         bytes_uploaded = 0
+
+        obsolete_remote = [
+            rname
+            for rname in sorted(remote_assets.keys())
+            if rname not in active_names
+            and (
+                _DAY_FILE_RE.match(rname)
+                or _HOUR_FILE_RE.match(rname)
+                or rname == LATEST_LUA_FILENAME
+            )
+        ]
+
+        manifest_remote = remote_assets.get(MANIFEST_FILENAME)
+        core_local = {k: v for k, v in local_shas.items() if k != LATEST_LUA_FILENAME}
+        core_remote = {k: v for k, v in remote_shas.items() if k != LATEST_LUA_FILENAME}
+        lua_presence_same = (LATEST_LUA_FILENAME in local_shas) == (LATEST_LUA_FILENAME in remote_assets)
+        if (
+            not obsolete_remote
+            and manifest_remote is not None
+            and remote_shas
+            and core_local == core_remote
+            and lua_presence_same
+        ):
+            return {
+                "ok": True,
+                "dry_run": False,
+                "repo": clean_repo,
+                "tag": clean_tag,
+                "manifest": manifest,
+                "stage_dir": str(stage_dir) if stage_dir is not None else None,
+                "planned_assets": sorted(active_names),
+                "uploaded": [],
+                "skipped_unchanged": sorted(active_names),
+                "deleted_remote": [],
+                "bytes_uploaded": 0,
+                "bytes_uploaded_human": format_bytes_decimal(0),
+                "total_bundle_bytes": int(bundle["total_bytes"]),
+                "total_bundle_bytes_human": str(bundle["total_bytes_human"]),
+            }
 
         # Upload missing/changed data assets BEFORE manifest.json
         for fname in sorted(local_shas.keys()):
