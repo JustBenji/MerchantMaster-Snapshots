@@ -99,10 +99,11 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" flat_assets/* --clobber
+          if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" flat_assets/* --clobber -R "$GH_REPO"
           else
-            gh release create "$TAG" flat_assets/* --title "MerchantMasterSync $TAG" --generate-notes
+            gh release create "$TAG" flat_assets/* --title "MerchantMasterSync $TAG" --generate-notes -R "$GH_REPO"
           fi
