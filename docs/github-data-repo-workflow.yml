@@ -1,0 +1,126 @@
+# MerchantMaster SnapshotData V2 - Automated Hourly Publisher Workflow
+#
+# Copy this file to `.github/workflows/publish-snapshots.yml` inside your
+# separate public data repository (for example `JustBenji/MerchantMaster-SnapshotData`).
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   - BLIZZARD_CLIENT_ID      Battle.net API Client ID
+#   - BLIZZARD_CLIENT_SECRET  Battle.net API Client Secret
+#
+# Optional repository variables (Settings -> Secrets and variables -> Actions -> Variables):
+#   - BLIZZARD_REGION         eu | us | kr | tw (default: eu)
+#   - BLIZZARD_HOUSE_MAP      JSON map of "<ruleset>:<house>" -> "<Economy>"
+#                             (default: {"2:114":"Normal-Horde","2:111":"Normal-Alliance"})
+#
+# Typical rolling release footprint (decimal units: 1 KB = 1,000 B, 1 MB = 1,000 KB):
+#   - Hourly delta package (mm-hour-YYYY-MM-DD-HH.csv.gz): ~100 KB to 350 KB
+#   - Daily compacted package (mm-day-YYYY-MM-DD.csv.gz):  ~1.5 MB to 3.5 MB
+#   - Latest depth/velocity meta (mm-meta-latest.json.gz): ~150 KB to 500 KB
+#   - Full 30-day rolling release bundle:                  ~45 MB to 110 MB total
+#   - manifest.json index:                                 ~8 KB to 15 KB
+#
+# GitHub Releases serves all assets over GitHub's CDN with zero API key needed
+# for community players running SnapshotMaker V2 (`pull-github` / `sync_mode=github`).
+
+name: Publish MerchantMaster Snapshots
+
+on:
+  schedule:
+    # Run every hour at :15 UTC (Blizzard Forever AH data refreshes hourly)
+    - cron: "15 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force Blizzard ingest and Lua re-export even if unchanged"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: merchantmaster-snapshot-publish
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  RELEASE_TAG: "snapshots-live"
+  WORK_DIR: "${{ runner.temp }}/mm-snapshots"
+
+jobs:
+  poll-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install MerchantMaster Snapshots (stdlib-only)
+        run: |
+          python -B -m pip install --no-deps --upgrade \
+            "https://github.com/JustBenji/MerchantMaster-Snapshots/archive/refs/heads/main.zip"
+          python -B -m snapshot_builder --help
+
+      - name: Prepare workspace & restore rolling 30-day history from release
+        run: |
+          mkdir -p "$WORK_DIR/out" "$WORK_DIR/stage"
+          # On warm runs, hydrate the ephemeral runner's SQLite DB from the existing
+          # rolling 30-day release assets so prior days and earlier hours today stay intact.
+          # On a brand-new repository (first run, no release yet), ignore 404 cleanly.
+          python -B -m snapshot_builder pull-github \
+            --repo "${{ github.repository }}" \
+            --tag "$RELEASE_TAG" \
+            --db "$WORK_DIR/snapshots.sqlite3" \
+            --no-export \
+            --log-file "$WORK_DIR/sync.log" || echo "No existing release yet; starting fresh."
+
+      - name: Poll Blizzard Forever AH API & build local SQLite + SnapshotData.lua
+        env:
+          BLIZZARD_CLIENT_ID: ${{ secrets.BLIZZARD_CLIENT_ID }}
+          BLIZZARD_CLIENT_SECRET: ${{ secrets.BLIZZARD_CLIENT_SECRET }}
+          BLIZZARD_REGION: ${{ vars.BLIZZARD_REGION || 'eu' }}
+          BLIZZARD_HOUSE_MAP: ${{ vars.BLIZZARD_HOUSE_MAP || '{"2:114":"Normal-Horde","2:111":"Normal-Alliance"}' }}
+        run: |
+          FORCE_FLAG=""
+          if [ "${{ inputs.force }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          python -B -m snapshot_builder sync \
+            --source blizzard \
+            --db "$WORK_DIR/snapshots.sqlite3" \
+            --out-dir "$WORK_DIR/out" \
+            --log-file "$WORK_DIR/sync.log" \
+            $FORCE_FLAG
+
+      - name: Build 30-day rolling bundle & publish delta assets to GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Builds:
+          #   - mm-day-YYYY-MM-DD.csv.gz (completed UTC days, up to 30 days)
+          #   - mm-hour-YYYY-MM-DD-HH.csv.gz (today's UTC hourly deltas)
+          #   - mm-meta-latest.json.gz (latest depth tiers + 7d velocity)
+          #   - manifest.json (SHA256 checksums + decimal byte sizes, uploaded LAST)
+          # Unchanged assets are skipped; expired (>30d) and compacted prior-day
+          # hourly assets are deleted from the release automatically.
+          python -B -m snapshot_builder publish-github \
+            --repo "${{ github.repository }}" \
+            --tag "$RELEASE_TAG" \
+            --stage-dir "$WORK_DIR/stage" \
+            --db "$WORK_DIR/snapshots.sqlite3" \
+            --out-dir "$WORK_DIR/out" \
+            --log-file "$WORK_DIR/sync.log"
+
+      - name: Print post-publish status summary
+        if: always()
+        run: |
+          python -B -m snapshot_builder status \
+            --db "$WORK_DIR/snapshots.sqlite3" \
+            --out-dir "$WORK_DIR/out" || true

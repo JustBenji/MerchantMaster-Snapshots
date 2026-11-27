@@ -16,7 +16,13 @@ import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 from xml.sax.saxutils import escape as xml_escape
 
-from .config import PACKAGE_DIR, TASK_NAME
+from .config import (
+    PACKAGE_DIR,
+    TASK_NAME,
+    VALID_SYNC_MODES,
+    validate_github_repo,
+    validate_github_tag,
+)
 
 DEFAULT_INTERVAL_MINUTES = 15
 MIN_INTERVAL_MINUTES = 1
@@ -82,12 +88,24 @@ def _resolve_current_user_id(user_id: Optional[str] = None) -> str:
         return ""
 
 
+def _normalize_task_source(source: str) -> str:
+    clean = str(source or "").strip().lower()
+    if not clean:
+        return ""
+    if clean not in VALID_SYNC_MODES:
+        raise ValueError(f"Unsupported scheduler sync source: {source!r}")
+    return clean
+
+
 def build_task_exec_parts(
     python_exe: Optional[Path | str] = None,
     source: str = "blizzard",
     db_path: Optional[Path | str] = None,
     out_dir: Optional[Path | str] = None,
     entry_script: Optional[Path | str] = None,
+    repo: Optional[str] = None,
+    tag: Optional[str] = None,
+    log_file: Optional[Path | str] = None,
 ) -> Tuple[str, str]:
     """Return (command, arguments) for hidden pythonw.exe sync execution."""
     pyw = resolve_pythonw(python_exe)
@@ -97,12 +115,19 @@ def build_task_exec_parts(
         else (PACKAGE_DIR / "__main__.py")
     )
     arg_parts = [f'"{script}"', "sync"]
-    if source:
-        arg_parts.extend(["--source", "blizzard"])
+    clean_src = _normalize_task_source(source)
+    if clean_src:
+        arg_parts.extend(["--source", clean_src])
+    if repo:
+        arg_parts.extend(["--repo", validate_github_repo(repo)])
+    if tag:
+        arg_parts.extend(["--tag", validate_github_tag(tag)])
     if db_path is not None:
         arg_parts.extend(["--db", f'"{Path(db_path)}"'])
     if out_dir is not None:
         arg_parts.extend(["--out-dir", f'"{Path(out_dir)}"'])
+    if log_file is not None:
+        arg_parts.extend(["--log-file", f'"{Path(log_file)}"'])
     return f'"{pyw}"', " ".join(arg_parts)
 
 
@@ -115,6 +140,9 @@ def build_task_xml(
     interval_minutes: int = DEFAULT_INTERVAL_MINUTES,
     start_boundary: Optional[str] = None,
     user_id: Optional[str] = None,
+    repo: Optional[str] = None,
+    tag: Optional[str] = None,
+    log_file: Optional[Path | str] = None,
 ) -> str:
     """Build a 24/7 resilient Windows Task Scheduler XML definition (UTF-16 target).
 
@@ -139,6 +167,9 @@ def build_task_xml(
         db_path=db_path,
         out_dir=out_dir,
         entry_script=entry_script,
+        repo=repo,
+        tag=tag,
+        log_file=log_file,
     )
 
     user_xml = (
@@ -255,15 +286,25 @@ def _build_posix_sync_argv(
     source: str = "blizzard",
     db_path: Optional[Path | str] = None,
     out_dir: Optional[Path | str] = None,
+    repo: Optional[str] = None,
+    tag: Optional[str] = None,
+    log_file: Optional[Path | str] = None,
 ) -> List[str]:
     py = os.fspath(python_exe) if python_exe is not None else sys.executable
     argv = [str(py), "-m", "snapshot_builder", "sync"]
-    if source:
-        argv.extend(["--source", "blizzard"])
+    clean_src = _normalize_task_source(source)
+    if clean_src:
+        argv.extend(["--source", clean_src])
+    if repo:
+        argv.extend(["--repo", validate_github_repo(repo)])
+    if tag:
+        argv.extend(["--tag", validate_github_tag(tag)])
     if db_path is not None:
         argv.extend(["--db", str(os.fspath(db_path))])
     if out_dir is not None:
         argv.extend(["--out-dir", str(os.fspath(out_dir))])
+    if log_file is not None:
+        argv.extend(["--log-file", str(os.fspath(log_file))])
     return argv
 
 
@@ -280,6 +321,9 @@ def build_systemd_units(
     source: str = "blizzard",
     db_path: Optional[Path | str] = None,
     out_dir: Optional[Path | str] = None,
+    repo: Optional[str] = None,
+    tag: Optional[str] = None,
+    log_file: Optional[Path | str] = None,
 ) -> Tuple[str, str]:
     """Build systemd --user .service and .timer unit file contents for Linux."""
     mins = validate_interval_minutes(interval_minutes)
@@ -288,6 +332,9 @@ def build_systemd_units(
         source=source,
         db_path=db_path,
         out_dir=out_dir,
+        repo=repo,
+        tag=tag,
+        log_file=log_file,
     )
     exec_start = " ".join(_systemd_quote(tok) for tok in argv)
     interval_span = f"{mins // 60}h" if mins % 60 == 0 else f"{mins}m"
@@ -341,6 +388,9 @@ def build_cron_line(
     db_path: Optional[Path | str] = None,
     out_dir: Optional[Path | str] = None,
     marker: str = CRON_MARKER,
+    repo: Optional[str] = None,
+    tag: Optional[str] = None,
+    log_file: Optional[Path | str] = None,
 ) -> str:
     """Build a single tagged crontab line for Linux snapshot syncing."""
     expr = build_cron_expression(interval_minutes)
@@ -349,6 +399,9 @@ def build_cron_line(
         source=source,
         db_path=db_path,
         out_dir=out_dir,
+        repo=repo,
+        tag=tag,
+        log_file=log_file,
     )
     cmd_str = " ".join(shlex.quote(tok) for tok in argv)
     return f"{expr} {cmd_str} >/dev/null 2>&1 {marker}"
@@ -389,6 +442,9 @@ def build_launchd_plist(
     db_path: Optional[Path | str] = None,
     out_dir: Optional[Path | str] = None,
     label: str = LAUNCHD_LABEL,
+    repo: Optional[str] = None,
+    tag: Optional[str] = None,
+    log_file: Optional[Path | str] = None,
 ) -> str:
     """Build a macOS LaunchAgent XML property list using plistlib."""
     mins = validate_interval_minutes(interval_minutes)
@@ -397,6 +453,9 @@ def build_launchd_plist(
         source=source,
         db_path=db_path,
         out_dir=out_dir,
+        repo=repo,
+        tag=tag,
+        log_file=log_file,
     )
     payload: Dict[str, Any] = {
         "Label": label,
@@ -822,6 +881,9 @@ def _install_task_win32(
     interval_minutes: int,
     entry_script: Optional[Path | str],
     user_id: Optional[str],
+    repo: Optional[str] = None,
+    tag: Optional[str] = None,
+    log_file: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     xml_text = build_task_xml(
         python_exe=python_exe,
@@ -831,6 +893,9 @@ def _install_task_win32(
         entry_script=entry_script,
         interval_minutes=interval_minutes,
         user_id=user_id,
+        repo=repo,
+        tag=tag,
+        log_file=log_file,
     )
     if dry_run:
         cmd = build_install_command(task_name=task_name, xml_path="<tmp-xml>")
@@ -884,6 +949,9 @@ def _install_task_systemd(
     out_dir: Optional[Path | str],
     dry_run: bool,
     interval_minutes: int,
+    repo: Optional[str] = None,
+    tag: Optional[str] = None,
+    log_file: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     service_text, timer_text = build_systemd_units(
         python_exe=python_exe,
@@ -891,6 +959,9 @@ def _install_task_systemd(
         source=source,
         db_path=db_path,
         out_dir=out_dir,
+        repo=repo,
+        tag=tag,
+        log_file=log_file,
     )
     unit_dir = _systemd_user_dir()
     service_path = unit_dir / f"{SYSTEMD_UNIT_NAME}.service"
@@ -955,6 +1026,9 @@ def _install_task_cron(
     out_dir: Optional[Path | str],
     dry_run: bool,
     interval_minutes: int,
+    repo: Optional[str] = None,
+    tag: Optional[str] = None,
+    log_file: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     cron_line = build_cron_line(
         python_exe=python_exe,
@@ -962,6 +1036,9 @@ def _install_task_cron(
         source=source,
         db_path=db_path,
         out_dir=out_dir,
+        repo=repo,
+        tag=tag,
+        log_file=log_file,
     )
     cmd = ["crontab", "-"]
     if dry_run:
@@ -1003,6 +1080,9 @@ def _install_task_launchd(
     out_dir: Optional[Path | str],
     dry_run: bool,
     interval_minutes: int,
+    repo: Optional[str] = None,
+    tag: Optional[str] = None,
+    log_file: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     plist_text = build_launchd_plist(
         python_exe=python_exe,
@@ -1011,6 +1091,9 @@ def _install_task_launchd(
         db_path=db_path,
         out_dir=out_dir,
         label=LAUNCHD_LABEL,
+        repo=repo,
+        tag=tag,
+        log_file=log_file,
     )
     plist_path = _launchd_plist_path(LAUNCHD_LABEL)
     uid = os.getuid() if hasattr(os, "getuid") else 0
@@ -1071,50 +1154,66 @@ def install_task(
     entry_script: Optional[Path | str] = None,
     user_id: Optional[str] = None,
     platform: Optional[str] = None,
+    repo: Optional[str] = None,
+    tag: Optional[str] = None,
+    log_file: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """Register the per-user 24/7 background sync task for the current platform."""
     validate_interval_minutes(interval_minutes)
+    clean_src = _normalize_task_source(source)
     plat = platform if platform is not None else sys.platform
     if plat == "win32":
         return _install_task_win32(
             task_name=task_name,
             python_exe=python_exe,
-            source=source,
+            source=clean_src,
             db_path=db_path,
             out_dir=out_dir,
             dry_run=dry_run,
             interval_minutes=interval_minutes,
             entry_script=entry_script,
             user_id=user_id,
+            repo=repo,
+            tag=tag,
+            log_file=log_file,
         )
     if plat == "darwin":
         return _install_task_launchd(
             python_exe=python_exe,
-            source=source,
+            source=clean_src,
             db_path=db_path,
             out_dir=out_dir,
             dry_run=dry_run,
             interval_minutes=interval_minutes,
+            repo=repo,
+            tag=tag,
+            log_file=log_file,
         )
     backend = _detect_linux_backend()
     if backend == "systemd":
         return _install_task_systemd(
             python_exe=python_exe,
-            source=source,
+            source=clean_src,
             db_path=db_path,
             out_dir=out_dir,
             dry_run=dry_run,
             interval_minutes=interval_minutes,
+            repo=repo,
+            tag=tag,
+            log_file=log_file,
         )
     if backend == "cron":
         return _install_task_cron(
             task_name=task_name,
             python_exe=python_exe,
-            source=source,
+            source=clean_src,
             db_path=db_path,
             out_dir=out_dir,
             dry_run=dry_run,
             interval_minutes=interval_minutes,
+            repo=repo,
+            tag=tag,
+            log_file=log_file,
         )
     return {
         "ok": False,

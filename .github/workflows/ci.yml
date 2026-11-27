@@ -64,7 +64,14 @@ jobs:
           test "$MODE" = "600"
 
           HOME="$TMP_HOME" XDG_DATA_HOME="" XDG_CONFIG_HOME="" PYTHONDONTWRITEBYTECODE=1 \
-            "$TMP_HOME/.local/bin/mm-snapshots" install-task --dry-run
+            "$TMP_HOME/.local/bin/mm-snapshots" install-task --source blizzard --dry-run
+
+          HOME="$TMP_HOME" XDG_DATA_HOME="" XDG_CONFIG_HOME="" PYTHONDONTWRITEBYTECODE=1 \
+            "$TMP_HOME/.local/bin/mm-snapshots" configure --sync-mode github --every-minutes 15
+          GH_DRY="$(HOME="$TMP_HOME" XDG_DATA_HOME="" XDG_CONFIG_HOME="" PYTHONDONTWRITEBYTECODE=1 \
+            "$TMP_HOME/.local/bin/mm-snapshots" install-task --source github --dry-run)"
+          echo "$GH_DRY"
+          echo "$GH_DRY" | grep -Fq -- "--source github"
 
       - name: Check repository hygiene
         run: |

@@ -539,6 +539,103 @@ class TestLinuxAndMacWowDetection(unittest.TestCase):
             self.assertEqual(detected, active_pfx_addons)
             self.assertTrue(empty_lutris.is_dir())
 
+    def test_github_source_in_schedulers_and_install_linux(self) -> None:
+        import importlib.util
+        from snapshot_builder.scheduler import (
+            build_cron_line,
+            build_launchd_plist,
+            build_systemd_units,
+            build_task_xml,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "snapshots.sqlite3"
+            out_dir = tmp_path / "MerchantMaster_Snapshots"
+            log_file = tmp_path / "sync.log"
+            py_exe = "/opt/mm/bin/python"
+
+            win_xml = build_task_xml(
+                python_exe=r"C:\Python\python.exe",
+                out_dir=out_dir,
+                db_path=db_path,
+                interval_minutes=60,
+                source="github",
+                repo="JustBenji/MerchantMaster-SnapshotData",
+                tag="snapshots-live",
+            )
+            self.assertIn("--source github", win_xml)
+            self.assertIn("--repo JustBenji/MerchantMaster-SnapshotData", win_xml)
+            self.assertIn("--tag snapshots-live", win_xml)
+
+            service_txt, timer_txt = build_systemd_units(
+                python_exe=py_exe,
+                out_dir=out_dir,
+                db_path=db_path,
+                interval_minutes=60,
+                source="github",
+                repo="JustBenji/MerchantMaster-SnapshotData",
+                tag="snapshots-live",
+            )
+            self.assertIn("--source", service_txt)
+            self.assertIn("github", service_txt)
+            self.assertIn("JustBenji/MerchantMaster-SnapshotData", service_txt)
+            self.assertIn("OnUnitActiveSec=1h", timer_txt)
+
+            cron_txt = build_cron_line(
+                python_exe=py_exe,
+                out_dir=out_dir,
+                db_path=db_path,
+                log_file=log_file,
+                interval_minutes=60,
+                source="github",
+                repo="JustBenji/MerchantMaster-SnapshotData",
+                tag="snapshots-live",
+            )
+            self.assertIn("--source github", cron_txt)
+            self.assertIn("--repo JustBenji/MerchantMaster-SnapshotData", cron_txt)
+
+            plist_txt = build_launchd_plist(
+                python_exe=py_exe,
+                out_dir=out_dir,
+                db_path=db_path,
+                log_file=log_file,
+                interval_minutes=60,
+                source="github",
+                repo="JustBenji/MerchantMaster-SnapshotData",
+                tag="snapshots-live",
+            )
+            self.assertIn("<string>--source</string>", plist_txt)
+            self.assertIn("<string>github</string>", plist_txt)
+            self.assertIn("<string>JustBenji/MerchantMaster-SnapshotData</string>", plist_txt)
+
+        installer_path = Path(__file__).resolve().parents[2] / "install_linux.py"
+        spec = importlib.util.spec_from_file_location("mm_install_linux", str(installer_path))
+        self.assertIsNotNone(spec)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+
+        parser = mod.build_parser()
+        parsed_default = parser.parse_args([])
+        self.assertEqual(parsed_default.sync_mode, "github")
+        parsed_custom = parser.parse_args(
+            ["--non-interactive", "--addons-dir", "/tmp/AddOns", "--no-sync"]
+        )
+        self.assertEqual(parsed_custom.addons_dir, "/tmp/AddOns")
+        self.assertTrue(parsed_custom.no_sync)
+        self.assertEqual(
+            mod.choose_post_install_action(
+                no_gui=True, non_interactive=False, has_display=False, has_tk=False, sync_mode="github", no_sync=True
+            ),
+            "none",
+        )
+        self.assertEqual(
+            mod.choose_post_install_action(
+                no_gui=True, non_interactive=False, has_display=False, has_tk=False, sync_mode="github", no_sync=False
+            ),
+            "github",
+        )
+
     def test_macos_wow_addons_detection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp) / "mac_home"

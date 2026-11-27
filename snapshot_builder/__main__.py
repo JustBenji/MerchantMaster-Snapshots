@@ -29,16 +29,23 @@ if __package__ in (None, ""):
     from snapshot_builder.config import (
         DEFAULT_BLIZZARD_REGION,
         DEFAULT_CATALOG_PATH,
+        DEFAULT_GITHUB_REPO,
+        DEFAULT_GITHUB_TAG,
         DEFAULT_OUT_DIR,
         ENV_CLIENT_ID,
         ENV_CLIENT_SECRET,
         MAX_EXPORT_BYTES,
         RETENTION_DAYS,
+        SYNC_MODE_BLIZZARD,
+        SYNC_MODE_GITHUB,
+        SYNC_MODE_PUBLISHER,
+        VALID_SYNC_MODES,
         SnapshotConfig,
         clear_blizzard_house_map,
         default_data_dir,
         default_db_path,
         default_house_map_path,
+        format_bytes_decimal,
         get_blizzard_credentials,
         has_blizzard_credentials,
         load_blizzard_compare_house_map,
@@ -52,6 +59,10 @@ if __package__ in (None, ""):
         set_blizzard_credentials,
     )
     from snapshot_builder.db import SnapshotDB
+    from snapshot_builder.github_sync import (
+        publish_to_github,
+        pull_from_github,
+    )
     from snapshot_builder.lua_exporter import export_snapshot_lua
     from snapshot_builder.scheduler import (
         DEFAULT_INTERVAL_MINUTES,
@@ -69,16 +80,23 @@ else:
     from .config import (
         DEFAULT_BLIZZARD_REGION,
         DEFAULT_CATALOG_PATH,
+        DEFAULT_GITHUB_REPO,
+        DEFAULT_GITHUB_TAG,
         DEFAULT_OUT_DIR,
         ENV_CLIENT_ID,
         ENV_CLIENT_SECRET,
         MAX_EXPORT_BYTES,
         RETENTION_DAYS,
+        SYNC_MODE_BLIZZARD,
+        SYNC_MODE_GITHUB,
+        SYNC_MODE_PUBLISHER,
+        VALID_SYNC_MODES,
         SnapshotConfig,
         clear_blizzard_house_map,
         default_data_dir,
         default_db_path,
         default_house_map_path,
+        format_bytes_decimal,
         get_blizzard_credentials,
         has_blizzard_credentials,
         load_blizzard_compare_house_map,
@@ -92,6 +110,7 @@ else:
         set_blizzard_credentials,
     )
     from .db import SnapshotDB
+    from .github_sync import publish_to_github, pull_from_github
     from .lua_exporter import export_snapshot_lua
     from .scheduler import (
         DEFAULT_INTERVAL_MINUTES,
@@ -122,10 +141,47 @@ _SECRET_TOKEN_RE = re.compile(
     r"|bearer\s+"
     r"|basic\s+"
     r"|access_token[\"'\s:=]+"
+    r"|(?<![A-Za-z0-9_])token[\"']?\s*[:=]\s*[\"']?"
     r"|client_secret[\"'\s:=]+"
     r"|client_id[\"'\s:=]+"
     r")([^\s,;\"'&]+)"
 )
+_GITHUB_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])(?:ghp|github_pat|gho|ghu|ghs)_[A-Za-z0-9_]+")
+
+
+class _ExplicitSourceAction(argparse.Action):
+    """Record when --source was explicitly supplied on the CLI."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: Optional[str] = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_source_explicit", True)
+
+
+def _scheduler_display_name(
+    backend: Optional[str] = None, platform: Optional[str] = None
+) -> str:
+    """Return explicit OS background scheduler name for human output."""
+    b = (backend or "").strip().lower()
+    if b == "schtasks":
+        return "Windows Task Scheduler"
+    if b == "launchd":
+        return "macOS launchd agent"
+    if b == "systemd":
+        return "Linux systemd user timer"
+    if b == "cron":
+        return "Linux systemd user timer (cron fallback)"
+    plat = platform if platform is not None else sys.platform
+    if plat == "win32":
+        return "Windows Task Scheduler"
+    if plat == "darwin":
+        return "macOS launchd agent"
+    return "Linux systemd user timer"
 
 
 def default_log_path() -> Path:
@@ -136,14 +192,19 @@ def default_log_path() -> Path:
     return default_data_dir() / "sync.log"
 
 
-def _sanitize_log_message(message: str) -> str:
+def _sanitize_log_message(message: str, extra_secrets: Sequence[str] = ()) -> str:
     """Strip any accidental credential/token patterns before logging or storing."""
     cleaned = _SECRET_TOKEN_RE.sub(r"\1[REDACTED]", str(message))
+    cleaned = _GITHUB_TOKEN_RE.sub("[REDACTED]", cleaned)
     secrets_to_scrub: List[str] = []
-    for env_key in (ENV_CLIENT_ID, ENV_CLIENT_SECRET):
+    for env_key in (ENV_CLIENT_ID, ENV_CLIENT_SECRET, "GITHUB_TOKEN"):
         secret_val = os.environ.get(env_key, "").strip()
         if secret_val:
             secrets_to_scrub.append(secret_val)
+    for extra in extra_secrets:
+        val = str(extra or "").strip()
+        if val:
+            secrets_to_scrub.append(val)
     creds = get_blizzard_credentials()
     if creds is not None:
         cid, csec = creds
@@ -232,8 +293,275 @@ def _fmt_age(ts: Optional[int], now_ts: int) -> str:
     return f"{hours}h {rem // 60}m"
 
 
+def _resolve_effective_sync_mode(
+    args: argparse.Namespace, runner_cfg: Dict[str, object]
+) -> str:
+    """Resolve sync mode from explicit --source override or runner_config.sync_mode."""
+    explicit_source = bool(getattr(args, "_source_explicit", False))
+    arg_source = str(getattr(args, "source", "") or "").strip().lower()
+    if explicit_source and arg_source in VALID_SYNC_MODES:
+        return arg_source
+    if arg_source in (SYNC_MODE_GITHUB, SYNC_MODE_PUBLISHER):
+        return arg_source
+    cfg_mode = str(runner_cfg.get("sync_mode") or SYNC_MODE_BLIZZARD).strip().lower()
+    return cfg_mode if cfg_mode in VALID_SYNC_MODES else SYNC_MODE_BLIZZARD
+
+
+def _print_github_pull_summary(
+    res: Dict[str, Any], log_fn: Any = None
+) -> None:
+    """Print and optionally log human-readable GitHub pull summary in decimal B/KB/MB/GB."""
+    def _emit(line: str) -> None:
+        if log_fn is not None:
+            log_fn(line)
+        print(line)
+
+    repo = res.get("repo") or DEFAULT_GITHUB_REPO
+    tag = res.get("tag") or DEFAULT_GITHUB_TAG
+    plan = res.get("plan") or {}
+    missing_days = plan.get("missing_days") or []
+    missing_hours = plan.get("missing_hours") or []
+    need_meta = bool(plan.get("need_meta"))
+    day_labels = [str(e.get("day_utc") or "") for e in missing_days if e.get("day_utc")]
+    hour_labels = [
+        f"{str(e.get('hour_utc') or '').zfill(2)}:00"
+        for e in missing_hours
+        if str(e.get("hour_utc") or "").strip() != ""
+    ]
+
+    if res.get("check_only"):
+        _emit(
+            f"[github-pull] check-only {repo}@{tag}: "
+            f"{plan.get('summary_text') or format_bytes_decimal(int(plan.get('total_bytes') or 0))}"
+        )
+        if day_labels:
+            _emit(f"  missing days ({len(day_labels)}): {', '.join(day_labels)}")
+        if hour_labels:
+            _emit(f"  missing hours ({len(hour_labels)}): {', '.join(hour_labels)}")
+        return
+
+    dl_human = format_bytes_decimal(int(res.get("bytes_downloaded") or 0))
+    pkgs = int(res.get("packages_downloaded") or 0)
+    rows = int(res.get("rows_ingested") or 0)
+    pruned = int(res.get("pruned_rows") or 0)
+    already = int(plan.get("already_synced_count") or 0)
+
+    if plan.get("up_to_date"):
+        _emit(
+            f"[github-pull] {repo}@{tag}: up to date "
+            f"({already} package(s) already synced, {dl_human} downloaded)"
+        )
+    else:
+        parts = [f"{len(missing_days)} day(s)", f"{len(missing_hours)} hour(s)"]
+        if need_meta:
+            parts.append("latest meta")
+        _emit(
+            f"[github-pull] {repo}@{tag}: pulled {pkgs} package(s) "
+            f"({', '.join(parts)}) | downloaded {dl_human} | rows={rows:,}"
+        )
+        if day_labels:
+            _emit(f"  caught up days ({len(day_labels)}): {', '.join(day_labels)}")
+        if hour_labels:
+            _emit(f"  caught up hours ({len(hour_labels)}): {', '.join(hour_labels)}")
+    if pruned > 0:
+        _emit(f"[prune] deleted {pruned:,} expired rows")
+    if res.get("export_path"):
+        exp_human = format_bytes_decimal(int(res.get("export_bytes") or 0))
+        _emit(f"[export] {res['export_path']} ({exp_human})")
+
+
+def run_pull_github(args: argparse.Namespace) -> int:
+    runner_cfg = load_runner_config()
+    repo = str(
+        getattr(args, "repo", None)
+        or runner_cfg.get("github_repo")
+        or DEFAULT_GITHUB_REPO
+    ).strip()
+    tag = str(
+        getattr(args, "tag", None)
+        or runner_cfg.get("github_tag")
+        or DEFAULT_GITHUB_TAG
+    ).strip()
+    local_dir = getattr(args, "local_dir", None)
+    db_path = resolve_default_db_path(getattr(args, "db", None))
+    no_export = bool(getattr(args, "no_export", False))
+    out_dir = None if no_export else resolve_default_out_dir(getattr(args, "out_dir", None))
+    check_only = bool(getattr(args, "check_only", False))
+    force = bool(getattr(args, "force", False))
+    retention_days = int(runner_cfg.get("retention_days") or RETENTION_DAYS)
+    max_export_bytes = int(runner_cfg.get("max_export_bytes") or MAX_EXPORT_BYTES)
+
+    log_path = Path(args.log_file) if getattr(args, "log_file", None) else default_log_path()
+    logger, log_handler = _open_sync_logger(log_path)
+
+    def _log_info(msg: str) -> None:
+        logger.info("%s", _sanitize_log_message(msg))
+
+    def _log_error(msg: str) -> None:
+        logger.error("%s", _sanitize_log_message(msg))
+
+    _log_info(
+        f"sync start source=github repo={repo} tag={tag} check_only={check_only} force={force}"
+    )
+    try:
+        with SnapshotDB(db_path) as db:
+            res = pull_from_github(
+                db=db,
+                repo=repo,
+                tag=tag,
+                local_dir=local_dir,
+                out_dir=out_dir,
+                catalog_path=_effective_catalog_path(),
+                check_only=check_only,
+                force=force,
+                retention_days=retention_days,
+                max_export_bytes=max_export_bytes,
+                strict_catalog=False,
+            )
+        _print_github_pull_summary(res, log_fn=_log_info)
+        _log_info("github pull complete ok")
+        return 0
+    except ValueError as exc:
+        err_msg = _sanitize_log_message(f"{type(exc).__name__}: {exc}")
+        _log_error(f"[github-pull] error: {err_msg}")
+        print(f"[github-pull] error: {err_msg}", file=sys.stderr)
+        return 1
+    except (
+        FileNotFoundError,
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        RuntimeError,
+    ) as exc:
+        err_msg = _sanitize_log_message(f"{type(exc).__name__}: {exc}")
+        _log_error(f"[github-pull] error: {err_msg}")
+        print(f"[github-pull] error: {err_msg}", file=sys.stderr)
+        return 1
+    finally:
+        _close_sync_logger(logger, log_handler)
+
+
+def run_publish_github(args: argparse.Namespace) -> int:
+    runner_cfg = load_runner_config()
+    repo = str(
+        getattr(args, "repo", None)
+        or runner_cfg.get("github_repo")
+        or DEFAULT_GITHUB_REPO
+    ).strip()
+    tag = str(
+        getattr(args, "tag", None)
+        or runner_cfg.get("github_tag")
+        or DEFAULT_GITHUB_TAG
+    ).strip()
+    dry_run = bool(getattr(args, "dry_run", False))
+    explicit_token = getattr(args, "token", None)
+    token_val = (
+        str(explicit_token).strip()
+        if explicit_token is not None
+        else ("" if dry_run else os.environ.get("GITHUB_TOKEN", "").strip())
+    )
+    extra_secrets = (token_val,) if token_val else ()
+    stage_dir = getattr(args, "stage_dir", None)
+    db_path = resolve_default_db_path(getattr(args, "db", None))
+    out_dir = resolve_default_out_dir(getattr(args, "out_dir", None))
+    retention_days = int(runner_cfg.get("retention_days") or RETENTION_DAYS)
+
+    if not db_path.is_file():
+        print(f"ERROR: DB not found at {db_path}", file=sys.stderr)
+        return 2
+
+    if not dry_run and not token_val:
+        print(
+            "ERROR: GitHub publish requires --token or GITHUB_TOKEN environment variable.",
+            file=sys.stderr,
+        )
+        return 2
+
+    lua_candidate = out_dir / "SnapshotData.lua"
+    lua_path: Optional[Path] = lua_candidate if lua_candidate.is_file() else None
+
+    log_path = Path(args.log_file) if getattr(args, "log_file", None) else default_log_path()
+    logger, log_handler = _open_sync_logger(log_path)
+
+    def _log_info(msg: str) -> None:
+        logger.info("%s", _sanitize_log_message(msg, extra_secrets=extra_secrets))
+
+    def _log_error(msg: str) -> None:
+        logger.error("%s", _sanitize_log_message(msg, extra_secrets=extra_secrets))
+
+    _log_info(f"github publish start repo={repo} tag={tag} dry_run={dry_run}")
+    try:
+        with SnapshotDB(db_path) as db:
+            res = publish_to_github(
+                db=db,
+                repo=repo,
+                tag=tag,
+                token=token_val if not dry_run else None,
+                stage_dir=stage_dir,
+                lua_path=lua_path,
+                dry_run=dry_run,
+                retention_days=retention_days,
+            )
+        bundle_human = format_bytes_decimal(int(res.get("total_bundle_bytes") or 0))
+        if dry_run:
+            planned = res.get("planned_assets") or []
+            msg = (
+                f"[github-publish] dry-run {res['repo']}@{res['tag']}: "
+                f"staged {len(planned)} asset(s) ({bundle_human})"
+            )
+            if res.get("stage_dir"):
+                msg += f" -> {res['stage_dir']}"
+        else:
+            uploaded = res.get("uploaded") or []
+            skipped = res.get("skipped_unchanged") or []
+            deleted = res.get("deleted_remote") or []
+            up_human = format_bytes_decimal(int(res.get("bytes_uploaded") or 0))
+            msg = (
+                f"[github-publish] {res['repo']}@{res['tag']}: "
+                f"uploaded {len(uploaded)} asset(s) ({up_human}), "
+                f"skipped {len(skipped)} unchanged, deleted {len(deleted)} obsolete | "
+                f"bundle {bundle_human}"
+            )
+        _log_info(msg)
+        print(msg)
+        return 0
+    except (
+        ValueError,
+        FileNotFoundError,
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        RuntimeError,
+    ) as exc:
+        err_msg = _sanitize_log_message(
+            f"{type(exc).__name__}: {exc}", extra_secrets=extra_secrets
+        )
+        _log_error(f"[github-publish] error: {err_msg}")
+        print(f"[github-publish] error: {err_msg}", file=sys.stderr)
+        return 1
+    finally:
+        _close_sync_logger(logger, log_handler)
+
+
 def run_sync(args: argparse.Namespace) -> int:
     runner_cfg = load_runner_config()
+    effective_mode = _resolve_effective_sync_mode(args, runner_cfg)
+    if effective_mode == SYNC_MODE_GITHUB:
+        gh_ns = argparse.Namespace(
+            repo=getattr(args, "repo", None),
+            tag=getattr(args, "tag", None),
+            local_dir=getattr(args, "local_dir", None),
+            db=getattr(args, "db", None),
+            out_dir=getattr(args, "out_dir", None),
+            check_only=False,
+            force=bool(getattr(args, "force", False)),
+            no_export=bool(getattr(args, "no_export", False)),
+            log_file=getattr(args, "log_file", None),
+        )
+        return run_pull_github(gh_ns)
+
     cfg = SnapshotConfig(
         db_path=resolve_default_db_path(args.db),
         out_dir=resolve_default_out_dir(args.out_dir),
@@ -251,14 +579,21 @@ def run_sync(args: argparse.Namespace) -> int:
     compare_changed = False
     results: List[Dict[str, Any]] = []
     source_errors: Dict[str, str] = {}
+    pub_token_raw = getattr(args, "token", None)
+    pub_token = (
+        str(pub_token_raw).strip()
+        if pub_token_raw is not None
+        else os.environ.get("GITHUB_TOKEN", "").strip()
+    )
+    extra_secrets = (pub_token,) if pub_token else ()
 
     def _log_info(msg: str) -> None:
-        logger.info("%s", _sanitize_log_message(msg))
+        logger.info("%s", _sanitize_log_message(msg, extra_secrets=extra_secrets))
 
     def _log_error(msg: str) -> None:
-        logger.error("%s", _sanitize_log_message(msg))
+        logger.error("%s", _sanitize_log_message(msg, extra_secrets=extra_secrets))
 
-    _log_info(f"sync start source=blizzard force={bool(args.force)}")
+    _log_info(f"sync start source={effective_mode} force={bool(args.force)}")
     try:
         with SnapshotDB(cfg.db_path) as db:
             velocity_rebuilt_economies = set()
@@ -488,8 +823,68 @@ def run_sync(args: argparse.Namespace) -> int:
                     _log_info(skip_msg)
                     print(skip_msg)
 
+            if effective_mode == SYNC_MODE_PUBLISHER and "blizzard" not in source_errors:
+                if not pub_token:
+                    warn_msg = (
+                        "[github-publish] warning: GITHUB_TOKEN not set; "
+                        "skipping GitHub Release publish (local Blizzard sync succeeded)"
+                    )
+                    logger.warning("%s", _sanitize_log_message(warn_msg))
+                    print(warn_msg, file=sys.stderr)
+                else:
+                    pub_repo = str(
+                        getattr(args, "repo", None)
+                        or runner_cfg.get("github_repo")
+                        or DEFAULT_GITHUB_REPO
+                    ).strip()
+                    pub_tag = str(
+                        getattr(args, "tag", None)
+                        or runner_cfg.get("github_tag")
+                        or DEFAULT_GITHUB_TAG
+                    ).strip()
+                    lua_candidate = cfg.out_dir / "SnapshotData.lua"
+                    try:
+                        pub_res = publish_to_github(
+                            db=db,
+                            repo=pub_repo,
+                            tag=pub_tag,
+                            token=pub_token,
+                            lua_path=lua_candidate if lua_candidate.is_file() else None,
+                            dry_run=False,
+                            retention_days=cfg.retention_days,
+                        )
+                        p_msg = (
+                            f"[github-publish] {pub_res['repo']}@{pub_res['tag']}: "
+                            f"uploaded {len(pub_res['uploaded'])} asset(s) "
+                            f"({format_bytes_decimal(int(pub_res.get('bytes_uploaded') or 0))}), "
+                            f"skipped {len(pub_res['skipped_unchanged'])} unchanged, "
+                            f"deleted {len(pub_res['deleted_remote'])} obsolete | "
+                            f"bundle {format_bytes_decimal(int(pub_res.get('total_bundle_bytes') or 0))}"
+                        )
+                        _log_info(p_msg)
+                        print(p_msg)
+                    except (
+                        ValueError,
+                        FileNotFoundError,
+                        urllib.error.URLError,
+                        http.client.HTTPException,
+                        TimeoutError,
+                        OSError,
+                        RuntimeError,
+                    ) as exc:
+                        err_msg = _sanitize_log_message(
+                            f"{type(exc).__name__}: {exc}",
+                            extra_secrets=extra_secrets,
+                        )
+                        source_errors["github_publish"] = err_msg
+                        _log_error(f"[github-publish] error: {err_msg}")
+                        print(f"[github-publish] error: {err_msg}", file=sys.stderr)
+
         if "blizzard" in source_errors:
             _log_info("sync finished with blizzard source error")
+            return 1
+        if "github_publish" in source_errors:
+            _log_info("sync finished with github publish error")
             return 1
         _log_info("sync complete ok")
         return 0
@@ -499,6 +894,7 @@ def run_sync(args: argparse.Namespace) -> int:
 
 def _print_task_status() -> None:
     ts = task_status()
+    sched_name = _scheduler_display_name(ts.get("backend"))
     if ts["installed"]:
         state_label = "enabled" if ts["enabled"] else "disabled"
         status_label = ts["status"] or "unknown"
@@ -511,6 +907,7 @@ def _print_task_status() -> None:
         )
     else:
         print(f"Scheduled Task: {ts['task_name']} | not installed")
+    print(f"  Background Scheduler: {sched_name} (OS-scheduled Python background script)")
 
 
 def run_status(args: argparse.Namespace) -> int:
@@ -823,17 +1220,42 @@ def run_discover(args: argparse.Namespace) -> int:
 
 
 def run_install_task(args: argparse.Namespace) -> int:
+    runner_cfg = load_runner_config()
+    effective_source = str(
+        getattr(args, "source", None)
+        or runner_cfg.get("sync_mode")
+        or SYNC_MODE_GITHUB
+    ).strip().lower()
+    raw_repo = getattr(args, "repo", None) or runner_cfg.get("github_repo")
+    raw_tag = getattr(args, "tag", None) or runner_cfg.get("github_tag")
+    task_repo = (
+        str(raw_repo).strip()
+        if raw_repo and str(raw_repo).strip() != DEFAULT_GITHUB_REPO
+        else None
+    )
+    task_tag = (
+        str(raw_tag).strip()
+        if raw_tag and str(raw_tag).strip() != DEFAULT_GITHUB_TAG
+        else None
+    )
+    db_target = resolve_default_db_path(getattr(args, "db", None))
+    out_target = resolve_default_out_dir(getattr(args, "out_dir", None))
     try:
         res = install_task(
-            source=args.source,
-            db_path=args.db,
-            out_dir=args.out_dir,
+            source=effective_source,
+            db_path=str(db_target) if getattr(args, "db", None) or runner_cfg.get("db_path") else None,
+            out_dir=str(out_target) if getattr(args, "out_dir", None) or runner_cfg.get("out_dir") else None,
             dry_run=bool(args.dry_run),
             interval_minutes=args.every_minutes,
+            repo=task_repo,
+            tag=task_tag,
+            log_file=getattr(args, "log_file", None),
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+    sched_name = _scheduler_display_name(res.get("backend"))
+    print(f"OS Background Scheduler: {sched_name} (OS-scheduled Python background script)")
     if res.get("command"):
         print("Command:", " ".join(res["command"]))
     if args.dry_run:
@@ -858,6 +1280,8 @@ def run_install_task(args: argparse.Namespace) -> int:
 
 def run_uninstall_task(args: argparse.Namespace) -> int:
     res = uninstall_task(dry_run=bool(args.dry_run))
+    sched_name = _scheduler_display_name(res.get("backend"))
+    print(f"OS Background Scheduler: {sched_name}")
     if res.get("command"):
         print("Command:", " ".join(res["command"]))
     if res.get("stdout"):
@@ -878,6 +1302,12 @@ def run_configure(args: argparse.Namespace) -> int:
         values["region"] = args.region
     if getattr(args, "source", None):
         values["source"] = args.source
+    if getattr(args, "sync_mode", None):
+        values["sync_mode"] = args.sync_mode
+    if getattr(args, "github_repo", None):
+        values["github_repo"] = args.github_repo
+    if getattr(args, "github_tag", None):
+        values["github_tag"] = args.github_tag
     if getattr(args, "every_minutes", None) is not None:
         values["interval_minutes"] = int(args.every_minutes)
     if getattr(args, "retention_days", None) is not None:
@@ -938,6 +1368,7 @@ def run_configure(args: argparse.Namespace) -> int:
     print(f"Config saved: {res['config_path']}")
     print(
         f"Settings: region={saved_cfg.get('region', DEFAULT_BLIZZARD_REGION)} | "
+        f"sync_mode={saved_cfg.get('sync_mode', SYNC_MODE_BLIZZARD)} | "
         f"source={saved_cfg.get('source', 'blizzard')} | "
         f"every={saved_cfg.get('interval_minutes', DEFAULT_INTERVAL_MINUTES)}m | "
         f"retention={saved_cfg.get('retention_days', RETENTION_DAYS)}d | "
@@ -946,6 +1377,10 @@ def run_configure(args: argparse.Namespace) -> int:
     print(f"Blizzard Credentials Configured: {res['creds']['configured']}")
     if res.get("task_result") is not None:
         tr = res["task_result"]
+        sched_name = _scheduler_display_name(tr.get("backend"))
+        print(
+            f"OS Background Scheduler: {sched_name} (OS-scheduled Python background script)"
+        )
         print(f"Scheduled Task Apply: ok={tr.get('ok')} ({tr.get('stdout') or tr.get('stderr')})")
 
     if getattr(args, "vacuum", False):
@@ -953,13 +1388,22 @@ def run_configure(args: argparse.Namespace) -> int:
         if db_target.is_file():
             with SnapshotDB(db_target) as db:
                 vac = db.vacuum()
-            print(f"Vacuum: {vac['bytes_before']} -> {vac['bytes_after']} bytes")
+            print(
+                f"Vacuum: {format_bytes_decimal(vac['bytes_before'])} -> "
+                f"{format_bytes_decimal(vac['bytes_after'])}"
+            )
         else:
             print(f"Vacuum skipped: DB not found at {db_target}")
 
     if getattr(args, "sync_now", False):
+        mode = str(saved_cfg.get("sync_mode") or SYNC_MODE_BLIZZARD)
         sync_ns = argparse.Namespace(
-            source="blizzard",
+            source=mode,
+            _source_explicit=True,
+            repo=saved_cfg.get("github_repo"),
+            tag=saved_cfg.get("github_tag"),
+            local_dir=None,
+            token=None,
             db=saved_cfg.get("db_path"),
             out_dir=saved_cfg.get("out_dir"),
             log_file=None,
@@ -977,23 +1421,96 @@ def run_setup_gui(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m snapshot_builder",
-        description="MerchantMaster Local Snapshot Builder (Blizzard Forever -> SQLite -> Lua)",
+        description="MerchantMaster Local Snapshot Builder (GitHub V2 Community Sync or Blizzard Forever -> SQLite -> Lua)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_sync = sub.add_parser("sync", help="Poll Blizzard snapshots, rebuild heatmaps, and export SnapshotData.lua")
+    p_sync = sub.add_parser(
+        "sync",
+        help="Sync snapshots (GitHub Community V2, Blizzard API, or Publisher), rebuild heatmaps, and export SnapshotData.lua",
+    )
     p_sync.add_argument(
         "--source",
-        choices=("blizzard",),
-        default="blizzard",
-        help="Snapshot source (default: blizzard)",
+        choices=VALID_SYNC_MODES,
+        default=SYNC_MODE_BLIZZARD,
+        action=_ExplicitSourceAction,
+        help="Override sync mode (blizzard, github, publisher; omit to follow runner_config sync_mode)",
     )
+    p_sync.add_argument("--repo", default=None, help="Override GitHub repo slug (owner/repo) for github/publisher mode")
+    p_sync.add_argument("--tag", default=None, help="Override GitHub Release tag for github/publisher mode")
+    p_sync.add_argument("--local-dir", default=None, help="Local bundle dir for github mode testing")
+    p_sync.add_argument("--token", default=None, help="GitHub API token for publisher mode (defaults to GITHUB_TOKEN)")
     p_sync.add_argument("--db", default=None, help="Override SQLite DB path")
     p_sync.add_argument("--out-dir", default=None, help="Override MerchantMaster_Snapshots dir")
     p_sync.add_argument("--log-file", default=None, help="Override rotating sync.log path")
     p_sync.add_argument("--force", action="store_true", help="Re-ingest even if snapshot_ts already synced")
     p_sync.add_argument("--no-export", action="store_true", help="Skip generating SnapshotData.lua")
     p_sync.set_defaults(func=run_sync)
+
+    p_pull_gh = sub.add_parser(
+        "pull-github",
+        help="Pull missing daily/hourly snapshot packages from GitHub Releases (no Blizzard API key needed)",
+    )
+    p_pull_gh.add_argument(
+        "--repo",
+        default=None,
+        help=f"GitHub data repo slug (default: {DEFAULT_GITHUB_REPO})",
+    )
+    p_pull_gh.add_argument(
+        "--tag",
+        default=None,
+        help=f"GitHub Release tag (default: {DEFAULT_GITHUB_TAG})",
+    )
+    p_pull_gh.add_argument(
+        "--local-dir",
+        default=None,
+        help="Read manifest.json and .csv.gz packages from a local directory instead of GitHub",
+    )
+    p_pull_gh.add_argument("--db", default=None, help="Override SQLite DB path")
+    p_pull_gh.add_argument("--out-dir", default=None, help="Override MerchantMaster_Snapshots dir")
+    p_pull_gh.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Inspect manifest and print missing days/hours and download size without mutating DB",
+    )
+    p_pull_gh.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-download all rolling days, today's hours, and meta packages regardless of cached receipts",
+    )
+    p_pull_gh.add_argument("--no-export", action="store_true", help="Skip generating SnapshotData.lua")
+    p_pull_gh.add_argument("--log-file", default=None, help="Override rotating sync.log path")
+    p_pull_gh.set_defaults(func=run_pull_github)
+
+    p_pub_gh = sub.add_parser(
+        "publish-github",
+        help="Build 30-day rolling daily/hourly .csv.gz bundle and publish delta assets to GitHub Releases",
+    )
+    p_pub_gh.add_argument(
+        "--repo",
+        default=None,
+        help=f"GitHub data repo slug (default: {DEFAULT_GITHUB_REPO})",
+    )
+    p_pub_gh.add_argument(
+        "--tag",
+        default=None,
+        help=f"GitHub Release tag (default: {DEFAULT_GITHUB_TAG})",
+    )
+    p_pub_gh.add_argument(
+        "--token",
+        default=None,
+        help="GitHub API token (defaults to GITHUB_TOKEN env var when not --dry-run)",
+    )
+    p_pub_gh.add_argument("--stage-dir", default=None, help="Directory to write staged bundle assets")
+    p_pub_gh.add_argument("--db", default=None, help="Override SQLite DB path")
+    p_pub_gh.add_argument("--out-dir", default=None, help="Override MerchantMaster_Snapshots dir")
+    p_pub_gh.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Build bundle locally and print planned upload summary without calling GitHub API",
+    )
+    p_pub_gh.add_argument("--log-file", default=None, help="Override rotating sync.log path")
+    p_pub_gh.set_defaults(func=run_publish_github)
 
     p_status = sub.add_parser("status", help="Show DB coverage, last sync age, and export status")
     p_status.add_argument("--db", default=None, help="Override SQLite DB path")
@@ -1039,9 +1556,12 @@ def build_parser() -> argparse.ArgumentParser:
         "install-task",
         help="Register per-user background scheduled task (default: every 15 minutes)",
     )
-    p_inst.add_argument("--source", choices=("blizzard",), default="blizzard")
+    p_inst.add_argument("--source", choices=VALID_SYNC_MODES, default=None)
+    p_inst.add_argument("--repo", default=None, help="Override GitHub repo slug (owner/repo) for github/publisher mode")
+    p_inst.add_argument("--tag", default=None, help="Override GitHub Release tag for github/publisher mode")
     p_inst.add_argument("--db", default=None)
     p_inst.add_argument("--out-dir", default=None)
+    p_inst.add_argument("--log-file", default=None)
     p_inst.add_argument(
         "--every-minutes",
         type=int,
@@ -1057,9 +1577,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cfg = sub.add_parser(
         "configure",
-        help="Configure region, Forever server/house, schedule, retention, storage paths, or API credentials",
+        help="Configure sync mode, GitHub repo/tag, region, Forever server/house, schedule, retention, storage paths, or API credentials",
     )
     p_cfg.add_argument("--region", choices=("eu", "us", "kr", "tw"), default=None)
+    p_cfg.add_argument(
+        "--sync-mode",
+        choices=VALID_SYNC_MODES,
+        default=None,
+        help="Sync mode: github (V2 no API key), blizzard (direct API), or publisher",
+    )
+    p_cfg.add_argument("--github-repo", default=None, help="GitHub data repo slug (owner/repo)")
+    p_cfg.add_argument("--github-tag", default=None, help="GitHub Release tag (e.g. snapshots-live)")
     p_cfg.add_argument(
         "--house",
         action="append",
@@ -1073,7 +1601,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--max-export-mb", type=int, default=None, help="Max SnapshotData.lua cap in MB (1..64)")
     p_cfg.add_argument("--db-path", default=None, help="Custom snapshots.sqlite3 path")
     p_cfg.add_argument("--out-dir", default=None, help="Custom MerchantMaster_Snapshots dir")
-    p_cfg.add_argument("--source", choices=("blizzard",), default=None)
+    p_cfg.add_argument("--source", choices=VALID_SYNC_MODES, default=None)
     p_cfg.add_argument(
         "--client-id",
         default=None,

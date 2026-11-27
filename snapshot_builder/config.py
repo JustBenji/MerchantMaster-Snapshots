@@ -33,9 +33,18 @@ HEAT24_CHUNK_SIZE = 300
 HEAT7X24_CHUNK_SIZE = 300
 
 DEFAULT_BLIZZARD_REGION = "eu"
+SYNC_MODE_BLIZZARD = "blizzard"
+SYNC_MODE_GITHUB = "github"
+SYNC_MODE_PUBLISHER = "publisher"
+VALID_SYNC_MODES = (SYNC_MODE_BLIZZARD, SYNC_MODE_GITHUB, SYNC_MODE_PUBLISHER)
+DEFAULT_GITHUB_REPO = "JustBenji/MerchantMaster-SnapshotData"
+DEFAULT_GITHUB_TAG = "snapshots-live"
 TASK_NAME = "MerchantMaster-SnapshotSync"
 ENV_CLIENT_ID = "BLIZZARD_CLIENT_ID"
 ENV_CLIENT_SECRET = "BLIZZARD_CLIENT_SECRET"
+
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_GITHUB_TAG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 _WOW_UNINSTALL_REG_PATHS: Tuple[Tuple[str, str, str], ...] = (
@@ -56,6 +65,63 @@ _WOW_COMMON_SUBDIRS: Tuple[Path, ...] = (
 _CATALOG_ITEM_RE = re.compile(r"^\s*I\((\d+),", re.MULTILINE)
 
 HouseKey = Union[int, Tuple[int, int]]
+
+
+def format_bytes_decimal(num_bytes: int) -> str:
+    """Format a byte count using decimal base-1000 units (B, KB, MB, GB)."""
+    n = int(num_bytes)
+    sign = "-" if n < 0 else ""
+    val = float(abs(n))
+    if val < 1000.0:
+        return f"{sign}{int(val)} B"
+    units = ("KB", "MB", "GB")
+    val /= 1000.0
+    for idx, unit in enumerate(units):
+        is_last = idx == len(units) - 1
+        if not is_last and val >= 999.5:
+            val /= 1000.0
+            continue
+        if val < 10.0:
+            rounded = round(val, 2)
+            if rounded >= 10.0:
+                return f"{sign}{rounded:.1f} {unit}"
+            return f"{sign}{val:.2f} {unit}"
+        if val < 100.0:
+            rounded = round(val, 1)
+            if rounded >= 100.0:
+                return f"{sign}{rounded:.0f} {unit}"
+            return f"{sign}{val:.1f} {unit}"
+        return f"{sign}{val:.0f} {unit}"
+    return f"{sign}{val:.0f} GB"
+
+
+def validate_github_repo(repo: str) -> str:
+    """Validate a GitHub repository slug ('owner/repo') without path traversal."""
+    clean = str(repo or "").strip()
+    if not clean or not _GITHUB_REPO_RE.match(clean):
+        raise ValueError(f"Invalid GitHub repo slug: {repo!r}")
+    owner, name = clean.split("/", 1)
+    if (
+        owner in (".", "..")
+        or name in (".", "..")
+        or ".." in owner
+        or ".." in name
+    ):
+        raise ValueError(f"Invalid GitHub repo slug: {repo!r}")
+    return clean
+
+
+def validate_github_tag(tag: str) -> str:
+    """Validate a GitHub Release tag name without path separators or traversal."""
+    clean = str(tag or "").strip()
+    if (
+        not clean
+        or not _GITHUB_TAG_RE.match(clean)
+        or clean in (".", "..")
+        or ".." in clean
+    ):
+        raise ValueError(f"Invalid GitHub release tag: {tag!r}")
+    return clean
 
 
 def default_data_dir(platform: Optional[str] = None) -> Path:
@@ -496,6 +562,9 @@ _ALLOWED_RUNNER_CONFIG_KEYS = frozenset(
         "catalog_path",
         "interval_minutes",
         "source",
+        "sync_mode",
+        "github_repo",
+        "github_tag",
     }
 )
 
@@ -526,6 +595,20 @@ def _sanitize_runner_config(raw: object) -> Dict[str, object]:
             s = str(v).strip().lower()
             if s:
                 out[ks] = "blizzard"
+        elif ks == "sync_mode":
+            s = str(v).strip().lower()
+            if s in VALID_SYNC_MODES:
+                out[ks] = s
+        elif ks == "github_repo":
+            try:
+                out[ks] = validate_github_repo(str(v))
+            except ValueError:
+                pass
+        elif ks == "github_tag":
+            try:
+                out[ks] = validate_github_tag(str(v))
+            except ValueError:
+                pass
         elif ks == "retention_days":
             n = int(v)
             if 1 <= n <= 3650:
@@ -554,7 +637,9 @@ def load_runner_config(path: Optional[Path] = None) -> Dict[str, object]:
         parsed = json.loads(target.read_text(encoding="utf-8"))
     except Exception:
         return {}
-    return _sanitize_runner_config(parsed)
+    clean = _sanitize_runner_config(parsed)
+    clean.setdefault("sync_mode", SYNC_MODE_BLIZZARD)
+    return clean
 
 
 def save_runner_config(
@@ -1010,5 +1095,23 @@ class SnapshotConfig:
     )
     blizzard_compare_house_map: Dict[HouseKey, str] = field(
         default_factory=load_blizzard_compare_house_map
+    )
+    sync_mode: str = field(
+        default_factory=lambda: str(
+            _default_cfg_value("sync_mode", SYNC_MODE_BLIZZARD)
+        ).strip().lower()
+        or SYNC_MODE_BLIZZARD
+    )
+    github_repo: str = field(
+        default_factory=lambda: str(
+            _default_cfg_value("github_repo", DEFAULT_GITHUB_REPO)
+        ).strip()
+        or DEFAULT_GITHUB_REPO
+    )
+    github_tag: str = field(
+        default_factory=lambda: str(
+            _default_cfg_value("github_tag", DEFAULT_GITHUB_TAG)
+        ).strip()
+        or DEFAULT_GITHUB_TAG
     )
     tz: Optional[tzinfo] = None

@@ -104,10 +104,14 @@ def choose_post_install_action(
     non_interactive: bool,
     has_display: bool,
     has_tk: bool,
+    sync_mode: str = "blizzard",
+    no_sync: bool = False,
 ) -> str:
-    """Decide whether to open setup-gui ('gui'), CLI configure ('cli'), or stop ('none')."""
-    if non_interactive:
+    """Decide whether to run automatic 'github', 'gui', CLI 'cli', or stop ('none')."""
+    if non_interactive or no_sync:
         return "none"
+    if str(sync_mode or "").strip().lower() == "github":
+        return "github"
     if not no_gui and has_display and has_tk:
         return "gui"
     return "cli"
@@ -226,16 +230,79 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override launcher directory (default: ~/.local/bin)",
     )
     parser.add_argument(
+        "--sync-mode",
+        choices=("github", "blizzard"),
+        default="github",
+        help="Initial setup mode: github (V2 zero-API auto-sync, default) or blizzard (direct API)",
+    )
+    parser.add_argument(
+        "--addons-dir",
+        default=None,
+        help="Explicit WoW Forever Interface/AddOns folder (skips auto-detection)",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default=None,
+        help="Explicit MerchantMaster_Snapshots export folder",
+    )
+    parser.add_argument(
+        "--every-minutes",
+        type=int,
+        default=15,
+        help="Background sync interval in minutes (default: 15)",
+    )
+    parser.add_argument("--repo", default=None, help="Override GitHub data repo slug (owner/repo)")
+    parser.add_argument("--tag", default=None, help="Override GitHub Release tag")
+    parser.add_argument(
+        "--no-sync",
+        action="store_true",
+        help="Install package and launcher without scheduling or pulling snapshots yet",
+    )
+    parser.add_argument(
         "--no-gui",
         action="store_true",
-        help="Do not open the graphical setup window after installing",
+        help="Do not open the graphical setup window when using --sync-mode blizzard",
     )
     parser.add_argument(
         "--non-interactive",
         action="store_true",
-        help="Install only and exit without opening the GUI or prompting for credentials",
+        help="Install only and exit without running post-install configuration",
     )
     return parser
+
+
+def _resolve_target_out_dir(
+    explicit_out_dir: Optional[str],
+    explicit_addons_dir: Optional[str],
+    detected_addons: Optional[str],
+) -> Optional[Path]:
+    if explicit_out_dir:
+        return Path(explicit_out_dir).expanduser()
+    if explicit_addons_dir:
+        return Path(explicit_addons_dir).expanduser() / "MerchantMaster_Snapshots"
+    if detected_addons:
+        return Path(detected_addons) / "MerchantMaster_Snapshots"
+    if sys.stdin is not None and hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
+        print(
+            "Enter your WoW Forever Interface/AddOns path "
+            "(or press Enter to auto-detect later):"
+        )
+        entered = input("WoW Forever AddOns path: ").strip().strip('"').strip("'")
+        if entered:
+            p = Path(entered).expanduser()
+            low = p.name.lower()
+            if low == "merchantmaster_snapshots":
+                return p
+            if low == "addons":
+                return p / "MerchantMaster_Snapshots"
+            if low == "interface":
+                return p / "AddOns" / "MerchantMaster_Snapshots"
+            if low == "_forever_":
+                return p / "Interface" / "AddOns" / "MerchantMaster_Snapshots"
+            if (p / "_forever_").is_dir():
+                return p / "_forever_" / "Interface" / "AddOns" / "MerchantMaster_Snapshots"
+            return p / "MerchantMaster_Snapshots"
+    return None
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -271,13 +338,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     print(f"Installed launcher: {launcher_path}")
-    detected_addons = detect_wow_addons_with_venv(venv_python)
-    if detected_addons:
+    detected_addons = (
+        None
+        if (args.out_dir or args.addons_dir)
+        else detect_wow_addons_with_venv(venv_python)
+    )
+    if args.out_dir:
+        print(f"Using snapshot export folder: {args.out_dir}")
+    elif args.addons_dir:
+        print(f"Using WoW Forever AddOns folder: {args.addons_dir}")
+    elif detected_addons:
         print(f"Detected WoW Forever AddOns folder: {detected_addons}")
     else:
         print(
             "WoW Forever AddOns folder was not auto-detected. "
-            "You can browse to your _forever_/Interface/AddOns folder during setup."
+            "You can pass --addons-dir <path> or pick it in setup later."
         )
 
     path_entries = [
@@ -288,18 +363,49 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if os.path.normpath(str(bin_dir)) not in path_entries:
         print(f"Tip: run {launcher_path} directly (or add {bin_dir} to your PATH).")
 
-    next_cli_cmd = (
-        f"{launcher_path} configure --prompt-creds --region eu "
-        "--house Normal-Horde --apply-task --sync-now"
-    )
+    next_gh_cmd = f"{launcher_path} configure --sync-mode github --apply-task --sync-now"
     has_disp = has_gui_display()
-    has_tk = probe_tkinter_available(venv_python) if (not args.no_gui and not args.non_interactive and has_disp) else False
+    need_tk = args.sync_mode == "blizzard" and not args.no_gui and not args.non_interactive and not args.no_sync and has_disp
+    has_tk = probe_tkinter_available(venv_python) if need_tk else False
     action = choose_post_install_action(
         no_gui=bool(args.no_gui),
         non_interactive=bool(args.non_interactive),
         has_display=has_disp,
         has_tk=has_tk,
+        sync_mode=args.sync_mode,
+        no_sync=bool(args.no_sync),
     )
+
+    if action == "github":
+        target_out = _resolve_target_out_dir(args.out_dir, args.addons_dir, detected_addons)
+        cfg_cmd = [
+            str(venv_python),
+            "-B",
+            "-m",
+            "snapshot_builder",
+            "configure",
+            "--sync-mode",
+            "github",
+            "--every-minutes",
+            str(max(1, min(1439, int(args.every_minutes)))),
+            "--apply-task",
+            "--sync-now",
+        ]
+        if target_out is not None:
+            cfg_cmd.extend(["--out-dir", str(target_out)])
+        if args.repo:
+            cfg_cmd.extend(["--github-repo", str(args.repo)])
+        if args.tag:
+            cfg_cmd.extend(["--github-tag", str(args.tag)])
+        print("Configuring GitHub Auto-Sync (Zero API Key) and pulling snapshots...")
+        proc = subprocess.run(cfg_cmd, check=False)
+        if proc.returncode == 0:
+            print("")
+            print("GitHub Snapshot Sync is active! Type /reload inside WoW to load SnapshotData.lua.")
+            print(f"  Check status:   {launcher_path} status")
+            print(f"  Rebuild DB:     {launcher_path} sync --source github --force")
+            print(f"  Turn Off Sync:  {launcher_path} uninstall-task")
+        return int(proc.returncode)
 
     if action == "gui":
         print("Launching MerchantMaster Setup GUI...")
@@ -329,11 +435,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             return int(proc.returncode)
         print("Next step - run this command in your terminal to finish setup:")
-        print(f"  {next_cli_cmd}")
+        print(f"  {next_gh_cmd}")
         return 0
 
     print("Install complete! Next step:")
-    print(f"  {next_cli_cmd}")
+    print(f"  {next_gh_cmd}")
     return 0
 
 

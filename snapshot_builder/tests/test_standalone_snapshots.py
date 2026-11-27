@@ -61,7 +61,10 @@ class TestStandaloneDefaultsAndCLI(unittest.TestCase):
         self.assertFalse(hasattr(export_args, "include_tsm"))
 
         inst_args = parser.parse_args(["install-task"])
-        self.assertEqual(inst_args.source, "blizzard")
+        self.assertIsNone(inst_args.source)
+        for src in ("github", "blizzard", "publisher"):
+            self.assertEqual(parser.parse_args(["install-task", "--source", src]).source, src)
+            self.assertEqual(parser.parse_args(["configure", "--sync-mode", src]).sync_mode, src)
 
         # Legacy TSM CLI flags and sources are cleanly rejected by argparse
         for bad_argv in (

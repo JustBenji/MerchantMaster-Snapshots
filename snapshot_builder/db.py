@@ -10,7 +10,7 @@ import math
 from pathlib import Path
 import sqlite3
 import time
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from .config import RETENTION_DAYS
 
@@ -154,6 +154,17 @@ CREATE TABLE IF NOT EXISTS velocity_windows (
 CREATE TABLE IF NOT EXISTS builder_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS github_sync_packages (
+    package_key TEXT PRIMARY KEY,
+    kind        TEXT NOT NULL,
+    day_utc     TEXT NOT NULL,
+    hour_utc    TEXT NOT NULL DEFAULT '',
+    sha256      TEXT NOT NULL,
+    rows_count  INTEGER NOT NULL DEFAULT 0,
+    bytes       INTEGER NOT NULL DEFAULT 0,
+    synced_at   INTEGER NOT NULL
 );
 """
 
@@ -637,13 +648,10 @@ class SnapshotDB:
             "message": "latest_only",
         }
 
-    def prune_old(
-        self, now_ts: Optional[int] = None, retention_days: int = RETENTION_DAYS
-    ) -> int:
-        """Delete snapshot and velocity_obs rows older than retention_days."""
-        ref_ts = int(now_ts) if now_ts is not None else int(time.time())
-        cutoff = ref_ts - int(retention_days) * 86400
-        with self.conn:
+    def prune(self, cutoff_ts: int) -> int:
+        """Delete snapshot, velocity_obs, and velocity_windows rows older than cutoff_ts."""
+        cutoff = int(cutoff_ts)
+        def _run() -> int:
             cur_snap = self.conn.execute(
                 "DELETE FROM snapshots WHERE ts < ?", (cutoff,)
             )
@@ -658,6 +666,19 @@ class SnapshotDB:
                 self._delete_meta_prefix_locked("heatmap_mode:")
                 self._delete_meta_prefix_locked("historical_synced:")
             return deleted
+
+        if self.conn.in_transaction:
+            return _run()
+        with self.conn:
+            return _run()
+
+    def prune_old(
+        self, now_ts: Optional[int] = None, retention_days: int = RETENTION_DAYS
+    ) -> int:
+        """Delete snapshot and velocity_obs rows older than retention_days."""
+        ref_ts = int(now_ts) if now_ts is not None else int(time.time())
+        cutoff = ref_ts - int(retention_days) * 86400
+        return self.prune(cutoff)
 
     def upsert_item_depth(
         self,
@@ -1983,6 +2004,559 @@ class SnapshotDB:
                 (url, last_modified, etag, ts),
             )
 
+    def get_synced_github_packages(self) -> Dict[str, Dict[str, Any]]:
+        """Return synced GitHub Release packages keyed by package_key."""
+        rows = self.conn.execute(
+            """
+            SELECT package_key, kind, day_utc, hour_utc, sha256,
+                   rows_count, bytes, synced_at
+            FROM github_sync_packages
+            ORDER BY package_key ASC
+            """
+        ).fetchall()
+        return {str(r["package_key"]): dict(r) for r in rows}
+
+    def _record_synced_github_package_locked(
+        self,
+        package_key: str,
+        kind: str,
+        day_utc: str,
+        hour_utc: str,
+        sha256: str,
+        rows_count: int,
+        byte_size: int,
+        synced_at: Optional[int] = None,
+    ) -> None:
+        ts = int(synced_at) if synced_at is not None else int(time.time())
+        self.conn.execute(
+            """
+            INSERT INTO github_sync_packages (
+                package_key, kind, day_utc, hour_utc, sha256,
+                rows_count, bytes, synced_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(package_key) DO UPDATE SET
+                kind = excluded.kind,
+                day_utc = excluded.day_utc,
+                hour_utc = excluded.hour_utc,
+                sha256 = excluded.sha256,
+                rows_count = excluded.rows_count,
+                bytes = excluded.bytes,
+                synced_at = excluded.synced_at
+            """,
+            (
+                str(package_key),
+                str(kind),
+                str(day_utc),
+                str(hour_utc or ""),
+                str(sha256).lower(),
+                max(0, int(rows_count)),
+                max(0, int(byte_size)),
+                ts,
+            ),
+        )
+
+    def record_synced_github_package(
+        self,
+        package_key: str,
+        kind: str,
+        day_utc: str,
+        hour_utc: str,
+        sha256: str,
+        rows_count: int,
+        byte_size: int,
+        synced_at: Optional[int] = None,
+    ) -> None:
+        """Upsert a synced GitHub package receipt into github_sync_packages."""
+        if self.conn.in_transaction:
+            self._record_synced_github_package_locked(
+                package_key,
+                kind,
+                day_utc,
+                hour_utc,
+                sha256,
+                rows_count,
+                byte_size,
+                synced_at,
+            )
+            return
+        with self.conn:
+            self._record_synced_github_package_locked(
+                package_key,
+                kind,
+                day_utc,
+                hour_utc,
+                sha256,
+                rows_count,
+                byte_size,
+                synced_at,
+            )
+
+    def prune_github_sync_packages(self, cutoff_day_utc: str) -> int:
+        """Delete tracked GitHub day/hour packages older than cutoff_day_utc."""
+        cutoff = str(cutoff_day_utc or "").strip()
+        if not cutoff:
+            return 0
+
+        def _run() -> int:
+            cur = self.conn.execute(
+                """
+                DELETE FROM github_sync_packages
+                WHERE kind != 'meta' AND day_utc != '' AND day_utc < ?
+                """,
+                (cutoff,),
+            )
+            return int(cur.rowcount) if cur.rowcount > 0 else 0
+
+        if self.conn.in_transaction:
+            return _run()
+        with self.conn:
+            return _run()
+
+    def export_snapshot_rows_for_range(
+        self, start_ts: int, end_ts: int
+    ) -> List[Tuple[Any, ...]]:
+        """Export canonical 12-column snapshot rows in [start_ts, end_ts)."""
+        cur = self.conn.cursor()
+        cur.row_factory = None
+        cur.execute(
+            """
+            SELECT
+                economy_key, item_id, ts, dow, hour, source,
+                min_buyout, market_value, historical, recent_value,
+                qty, num_auctions
+            FROM snapshots
+            WHERE ts >= ? AND ts < ?
+            ORDER BY ts ASC, economy_key ASC, item_id ASC
+            """,
+            (int(start_ts), int(end_ts)),
+        )
+        rows = cur.fetchall()
+        cur.close()
+        return rows
+
+    def ingest_snapshot_rows_bulk(
+        self, rows: Iterable[Tuple[Any, ...]]
+    ) -> Tuple[int, Set[str]]:
+        """Bulk INSERT OR REPLACE canonical 12-column snapshot tuples."""
+        clean_rows: List[Tuple[Any, ...]] = []
+        affected: Set[str] = set()
+        for row in rows:
+            if len(row) < 12:
+                continue
+            econ = str(row[0]).strip()
+            item_id = int(row[1])
+            if not econ or item_id <= 0:
+                continue
+            ts = int(row[2])
+            dow = int(row[3])
+            hour = int(row[4])
+            source = str(row[5]).strip() or "blizzard"
+            min_b = max(0, int(row[6]))
+            mkt_v = max(0, int(row[7]))
+            hist_v = max(0, int(row[8]))
+            rec_v = max(0, int(row[9]))
+            qty = max(0, int(row[10]))
+            num_a = max(0, int(row[11]))
+            clean_rows.append(
+                (
+                    econ,
+                    item_id,
+                    ts,
+                    dow,
+                    hour,
+                    source,
+                    min_b,
+                    mkt_v,
+                    hist_v,
+                    rec_v,
+                    qty,
+                    num_a,
+                )
+            )
+            affected.add(econ)
+
+        if not clean_rows:
+            return (0, set())
+
+        def _run() -> None:
+            self.conn.executemany(
+                """
+                INSERT OR REPLACE INTO snapshots (
+                    economy_key, item_id, ts, dow, hour, source,
+                    min_buyout, market_value, historical, recent_value,
+                    qty, num_auctions
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                clean_rows,
+            )
+            for econ in sorted(affected):
+                self._set_meta_locked(f"heatmap_mode:{econ}", "dirty")
+                self._set_meta_locked(f"historical_synced:{econ}", "")
+
+        if self.conn.in_transaction:
+            _run()
+        else:
+            with self.conn:
+                _run()
+        return (len(clean_rows), affected)
+
+    def export_latest_meta_payload(self) -> Dict[str, Any]:
+        """Export deterministic latest item_depth, item_velocity, and velocity_windows."""
+        cur = self.conn.cursor()
+        cur.row_factory = None
+
+        cur.execute(
+            """
+            SELECT economy_key, item_id, ts, tiers_json
+            FROM item_depth
+            ORDER BY economy_key ASC, item_id ASC
+            """
+        )
+        depth_rows = [
+            [str(econ), int(iid), int(ts), str(tiers_json)]
+            for econ, iid, ts, tiers_json in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT economy_key, item_id, est_daily_x1000,
+                   obs_hours, confidence, raw_7d, updated_at
+            FROM item_velocity
+            ORDER BY economy_key ASC, item_id ASC
+            """
+        )
+        vel_rows = [
+            [
+                str(econ),
+                int(iid),
+                int(est_daily_x1000),
+                int(obs_hours),
+                int(confidence),
+                int(raw_7d),
+                int(updated_at),
+            ]
+            for econ, iid, est_daily_x1000, obs_hours, confidence, raw_7d, updated_at in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT economy_key, ts, dt_hours
+            FROM velocity_windows
+            ORDER BY economy_key ASC, ts ASC
+            """
+        )
+        win_rows = [
+            [str(econ), int(ts), float(dt_hours)]
+            for econ, ts, dt_hours in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT economy_key, item_id, ts, source,
+                   min_buyout, market_value, historical, recent_value, qty, num_auctions
+            FROM item_latest
+            WHERE economy_key NOT IN (SELECT DISTINCT economy_key FROM snapshots)
+            ORDER BY economy_key ASC, item_id ASC
+            """
+        )
+        latest_only_rows = [
+            [
+                str(econ),
+                int(iid),
+                int(ts),
+                str(source),
+                int(min_b),
+                int(mkt_v),
+                int(hist_v),
+                int(rec_v),
+                int(qty),
+                int(num_a),
+            ]
+            for econ, iid, ts, source, min_b, mkt_v, hist_v, rec_v, qty, num_a in cur.fetchall()
+        ]
+        cur.close()
+
+        econs = sorted(
+            {r[0] for r in depth_rows}
+            | {r[0] for r in vel_rows}
+            | {r[0] for r in win_rows}
+        )
+        latest_only_econs = sorted({r[0] for r in latest_only_rows})
+        return {
+            "schema_version": 2,
+            "economies": econs,
+            "item_depth": depth_rows,
+            "item_velocity": vel_rows,
+            "velocity_windows": win_rows,
+            "latest_only_economies": latest_only_econs,
+            "latest_only": latest_only_rows,
+        }
+
+    def ingest_latest_meta_payload(self, payload: Dict[str, Any]) -> None:
+        """Ingest item_depth, item_velocity, velocity_windows, and latest-only houses from a meta payload."""
+        if not isinstance(payload, dict):
+            raise ValueError("meta payload must be a JSON object")
+
+        raw_econs = payload.get("economies") or []
+        declared_econs = {
+            str(e).strip() for e in raw_econs if isinstance(e, str) and e.strip()
+        }
+
+        depth_tuples: List[Tuple[str, int, int, str]] = []
+        depth_econs: Set[str] = set(declared_econs)
+        for entry in payload.get("item_depth") or []:
+            if isinstance(entry, dict):
+                econ = str(entry.get("economy_key", "")).strip()
+                iid = int(entry.get("item_id", 0) or 0)
+                ts = int(entry.get("ts", 0) or 0)
+                tiers_raw = entry.get("tiers_json")
+                if tiers_raw is None and "tiers" in entry:
+                    tiers_raw = json.dumps(entry["tiers"], separators=(",", ":"))
+                tiers_json = str(tiers_raw or "[]")
+            elif isinstance(entry, (list, tuple)) and len(entry) >= 4:
+                econ = str(entry[0]).strip()
+                iid = int(entry[1])
+                ts = int(entry[2])
+                tiers_json = str(entry[3])
+            else:
+                continue
+            if not econ or iid <= 0:
+                continue
+            depth_econs.add(econ)
+            depth_tuples.append((econ, iid, ts, tiers_json))
+
+        vel_tuples: List[Tuple[str, int, int, int, int, int, int]] = []
+        vel_econs: Set[str] = set(declared_econs)
+        for entry in payload.get("item_velocity") or []:
+            if isinstance(entry, dict):
+                econ = str(entry.get("economy_key", "")).strip()
+                iid = int(entry.get("item_id", 0) or 0)
+                est = int(entry.get("est_daily_x1000", 0) or 0)
+                obs_h = int(entry.get("obs_hours", 0) or 0)
+                conf = int(entry.get("confidence", 0) or 0)
+                raw_7d = int(entry.get("raw_7d", 0) or 0)
+                upd = int(entry.get("updated_at", 0) or 0)
+            elif isinstance(entry, (list, tuple)) and len(entry) >= 7:
+                econ = str(entry[0]).strip()
+                iid = int(entry[1])
+                est = int(entry[2])
+                obs_h = int(entry[3])
+                conf = int(entry[4])
+                raw_7d = int(entry[5])
+                upd = int(entry[6])
+            else:
+                continue
+            if not econ or iid <= 0:
+                continue
+            vel_econs.add(econ)
+            vel_tuples.append((econ, iid, est, obs_h, conf, raw_7d, upd))
+
+        win_tuples: List[Tuple[str, int, float]] = []
+        win_econs: Set[str] = set(declared_econs)
+        for entry in payload.get("velocity_windows") or []:
+            if isinstance(entry, dict):
+                econ = str(entry.get("economy_key", "")).strip()
+                ts = int(entry.get("ts", 0) or 0)
+                dt_h = float(entry.get("dt_hours", 0.0) or 0.0)
+            elif isinstance(entry, (list, tuple)) and len(entry) >= 3:
+                econ = str(entry[0]).strip()
+                ts = int(entry[1])
+                dt_h = float(entry[2])
+            else:
+                continue
+            if not econ or ts <= 0:
+                continue
+            win_econs.add(econ)
+            win_tuples.append((econ, ts, dt_h))
+
+        latest_only_econs: Set[str] = {
+            str(e).strip()
+            for e in (payload.get("latest_only_economies") or [])
+            if isinstance(e, str) and str(e).strip()
+        }
+        latest_only_tuples: List[Tuple[str, int, int, str, int, int, int, int, int, int]] = []
+        for entry in payload.get("latest_only") or []:
+            if isinstance(entry, dict):
+                econ = str(entry.get("economy_key", "")).strip()
+                iid = int(entry.get("item_id", 0) or 0)
+                ts = int(entry.get("ts", 0) or 0)
+                src = str(entry.get("source", "blizzard") or "blizzard").strip() or "blizzard"
+                min_b = max(0, int(entry.get("min_buyout", 0) or 0))
+                mkt_v = max(0, int(entry.get("market_value", 0) or 0))
+                hist_v = max(0, int(entry.get("historical", 0) or 0))
+                rec_v = max(0, int(entry.get("recent_value", 0) or 0))
+                qty = max(0, int(entry.get("qty", 0) or 0))
+                num_a = max(0, int(entry.get("num_auctions", 0) or 0))
+            elif isinstance(entry, (list, tuple)) and len(entry) >= 10:
+                econ = str(entry[0]).strip()
+                iid = int(entry[1])
+                ts = int(entry[2])
+                src = str(entry[3] or "blizzard").strip() or "blizzard"
+                min_b = max(0, int(entry[4]))
+                mkt_v = max(0, int(entry[5]))
+                hist_v = max(0, int(entry[6]))
+                rec_v = max(0, int(entry[7]))
+                qty = max(0, int(entry[8]))
+                num_a = max(0, int(entry[9]))
+            else:
+                continue
+            if not econ or iid <= 0 or ts <= 0:
+                continue
+            latest_only_econs.add(econ)
+            latest_only_tuples.append(
+                (econ, iid, ts, src, min_b, mkt_v, hist_v, rec_v, qty, num_a)
+            )
+
+        def _run() -> None:
+            for econ in sorted(depth_econs):
+                self.conn.execute(
+                    "DELETE FROM item_depth WHERE economy_key = ?", (econ,)
+                )
+            if depth_tuples:
+                self.conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO item_depth (
+                        economy_key, item_id, ts, tiers_json
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    depth_tuples,
+                )
+
+            for econ in sorted(vel_econs):
+                self.conn.execute(
+                    "DELETE FROM item_velocity WHERE economy_key = ?", (econ,)
+                )
+            if vel_tuples:
+                self.conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO item_velocity (
+                        economy_key, item_id, est_daily_x1000,
+                        obs_hours, confidence, raw_7d, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    vel_tuples,
+                )
+
+            for econ in sorted(win_econs):
+                self.conn.execute(
+                    "DELETE FROM velocity_windows WHERE economy_key = ?", (econ,)
+                )
+            if win_tuples:
+                self.conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO velocity_windows (
+                        economy_key, ts, dt_hours
+                    ) VALUES (?, ?, ?)
+                    """,
+                    win_tuples,
+                )
+
+            if latest_only_econs or latest_only_tuples:
+                snap_econs = {
+                    str(r[0])
+                    for r in self.conn.execute(
+                        "SELECT DISTINCT economy_key FROM snapshots"
+                    ).fetchall()
+                }
+                for econ in sorted(latest_only_econs - snap_econs):
+                    self.conn.execute(
+                        "DELETE FROM item_latest WHERE economy_key = ?", (econ,)
+                    )
+                filtered_latest_only = [
+                    row for row in latest_only_tuples if row[0] not in snap_econs
+                ]
+                if filtered_latest_only:
+                    self.conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO item_latest (
+                            economy_key, item_id, ts, source,
+                            min_buyout, market_value, historical, recent_value,
+                            qty, num_auctions
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        filtered_latest_only,
+                    )
+
+        if self.conn.in_transaction:
+            _run()
+        else:
+            with self.conn:
+                _run()
+
+    def rebuild_derived_tables(
+        self,
+        economies: Iterable[str],
+        now_ts: Optional[int] = None,
+        retention_days: int = RETENTION_DAYS,
+    ) -> None:
+        """Recompute item_latest, historical medians, and heatmap_cells from snapshots."""
+        econ_list = sorted({str(e).strip() for e in economies if str(e).strip()})
+        if not econ_list:
+            return
+
+        if now_ts is not None:
+            ref_ts = int(now_ts)
+        else:
+            placeholders = ",".join("?" for _ in econ_list)
+            row = self.conn.execute(
+                f"SELECT MAX(ts) AS max_ts FROM snapshots WHERE economy_key IN ({placeholders})",
+                tuple(econ_list),
+            ).fetchone()
+            ref_ts = (
+                int(row["max_ts"])
+                if row is not None and row["max_ts"] is not None
+                else int(time.time())
+            )
+
+        for econ in econ_list:
+            with self.conn:
+                self.conn.execute(
+                    "DELETE FROM item_latest WHERE economy_key = ?",
+                    (econ,),
+                )
+                self.conn.execute(
+                    """
+                    WITH ranked AS (
+                        SELECT
+                            economy_key, item_id, ts, source,
+                            min_buyout, market_value, historical, recent_value,
+                            qty, num_auctions,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY economy_key, item_id
+                                ORDER BY ts DESC,
+                                         CASE WHEN source = 'blizzard' THEN 0 ELSE 1 END ASC
+                            ) AS rn
+                        FROM snapshots
+                        WHERE economy_key = ?
+                    )
+                    INSERT INTO item_latest (
+                        economy_key, item_id, ts, source,
+                        min_buyout, market_value, historical, recent_value,
+                        qty, num_auctions
+                    )
+                    SELECT
+                        economy_key, item_id, ts, source,
+                        min_buyout, market_value, historical, recent_value,
+                        qty, num_auctions
+                    FROM ranked
+                    WHERE rn = 1
+                    """,
+                    (econ,),
+                )
+                self._set_meta_locked(f"heatmap_mode:{econ}", "dirty")
+                self._set_meta_locked(f"historical_synced:{econ}", "")
+
+            self.recompute_blizzard_historical(
+                economy_key=econ,
+                now_ts=ref_ts,
+                retention_days=retention_days,
+            )
+            self.rebuild_heatmaps(
+                economy_key=econ,
+                now_ts=ref_ts,
+                retention_days=retention_days,
+            )
+
     def get_status(self) -> Dict[str, Any]:
         """Collect exact status metrics across all economies."""
         economies = self.get_economies()
@@ -2107,6 +2681,8 @@ class SnapshotDB:
             row_cnt = int(
                 self.conn.execute(f"SELECT COUNT(*) FROM {quoted_t}").fetchone()[0]
             )
+            if tname == "github_sync_packages" and row_cnt == 0:
+                continue
             col_rows = self.conn.execute(f"PRAGMA table_info({quoted_t})").fetchall()
             col_names = [str(c[1]) for c in col_rows]
             tables_info.append(

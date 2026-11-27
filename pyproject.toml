@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "merchantmaster-snapshots"
-version = "1.0.0"
+version = "2.0.0"
 description = "Local hourly AH snapshots and 7x24 heatmap builder for MerchantMaster"
 readme = "README.md"
 authors = [{ name = "JustBenji" }]

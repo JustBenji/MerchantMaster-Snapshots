@@ -37,9 +37,11 @@ from snapshot_builder.lua_exporter import (
     export_snapshot_lua,
 )
 from snapshot_builder.setup_gui import (
+    BLIZZARD_PORTAL_URL,
     apply_gui_values,
     build_gui_state,
     parse_house_spec,
+    verify_first_pull,
 )
 
 import os
@@ -509,6 +511,139 @@ print("LUA51_EXT_OK")
             ensure_companion_addon_files(out_dir)
             self.assertEqual(toc_path.read_bytes(), COMPANION_TOC_CONTENT.encode("ascii"))
             self.assertEqual(lua_path.read_bytes(), COMPANION_LUA_CONTENT.encode("ascii"))
+
+    def test_verify_first_pull_missing_creds_auth_fail_and_success(self) -> None:
+        self.assertEqual(BLIZZARD_PORTAL_URL, "https://develop.battle.net/access/clients")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "verify.sqlite3"
+            out_dir = tmp_path / "MerchantMaster_Snapshots"
+            cat_file = tmp_path / "Data_Recipes.lua"
+            cat_file.write_text('\tI(13468, "Black Lotus", 0)\n\tI(13464, "Golden Sansam", 0)\n', encoding="utf-8")
+
+            # 1. Missing credentials
+            logs_missing: list[str] = []
+            with mock.patch(
+                "snapshot_builder.setup_gui.has_blizzard_credentials",
+                return_value={"configured": False, "has_client_id": False, "has_client_secret": False},
+            ):
+                res_missing = verify_first_pull(
+                    region="eu",
+                    db_path=db_path,
+                    out_dir=out_dir,
+                    log_fn=logs_missing.append,
+                )
+            self.assertFalse(res_missing["ok"])
+            self.assertEqual(res_missing["stage"], "creds")
+            self.assertEqual(
+                res_missing["message"],
+                "Enter and save your Blizzard Client ID and Client Secret first.",
+            )
+            self.assertTrue(logs_missing)
+
+            # 2. Auth failure (both skipped response and raised exception) includes 10-minute note
+            with mock.patch(
+                "snapshot_builder.setup_gui.has_blizzard_credentials",
+                return_value={"configured": True, "has_client_id": True, "has_client_secret": True},
+            ):
+                res_auth_skip = verify_first_pull(
+                    region="eu",
+                    db_path=db_path,
+                    out_dir=out_dir,
+                    discover_fn=lambda region="eu": {
+                        "status": "skipped",
+                        "reason": "HTTP 401 Unauthorized",
+                    },
+                )
+                self.assertFalse(res_auth_skip["ok"])
+                self.assertEqual(res_auth_skip["stage"], "auth")
+                self.assertIn("up to 10 minutes to activate", res_auth_skip["message"])
+                self.assertIn("Error 500", res_auth_skip["message"])
+
+                def _raise_auth(region: str = "eu") -> dict:
+                    raise RuntimeError("HTTP Error 401: Unauthorized")
+
+                res_auth_exc = verify_first_pull(
+                    region="eu",
+                    db_path=db_path,
+                    out_dir=out_dir,
+                    discover_fn=_raise_auth,
+                )
+                self.assertFalse(res_auth_exc["ok"])
+                self.assertEqual(res_auth_exc["stage"], "auth")
+                self.assertIn("up to 10 minutes to activate", res_auth_exc["message"])
+
+                # 3. Successful pull with real SnapshotDB + SnapshotData.lua verification
+                seen_args: list[object] = []
+                t0 = int(datetime(2026, 11, 27, 12, 0, 0, tzinfo=timezone.utc).timestamp())
+
+                def _fake_sync(ns_args: object) -> int:
+                    seen_args.append(ns_args)
+                    with SnapshotDB(Path(getattr(ns_args, "db"))) as db:
+                        db.ingest_snapshot(
+                            "Normal-Horde",
+                            "blizzard",
+                            t0,
+                            [
+                                {
+                                    "item_id": 13468,
+                                    "min_buyout": 80000,
+                                    "market_value": 85000,
+                                    "qty": 6,
+                                    "num_auctions": 2,
+                                },
+                                {
+                                    "item_id": 13464,
+                                    "min_buyout": 12000,
+                                    "market_value": 13500,
+                                    "qty": 20,
+                                    "num_auctions": 4,
+                                },
+                            ],
+                            tz=timezone.utc,
+                        )
+                        export_snapshot_lua(
+                            db=db,
+                            out_dir=Path(getattr(ns_args, "out_dir")),
+                            catalog_path=cat_file,
+                            now_ts=t0,
+                            system_overrides={"skip_task_status": True},
+                        )
+                    return 0
+
+                logs_ok: list[str] = []
+                res_ok = verify_first_pull(
+                    region="eu",
+                    db_path=db_path,
+                    out_dir=out_dir,
+                    houses=["2:114=Normal-Horde"],
+                    log_fn=logs_ok.append,
+                    discover_fn=lambda region="eu": {
+                        "status": "ok",
+                        "namespace": f"dynamic-classic1x-{region}",
+                        "rulesets": [{"id": 2, "name": "Normal"}],
+                    },
+                    sync_fn=_fake_sync,
+                )
+
+            self.assertTrue(res_ok["ok"], res_ok)
+            self.assertEqual(res_ok["stage"], "ok")
+            self.assertEqual(res_ok["item_count"], 2)
+            self.assertEqual(res_ok["house_count"], 1)
+            lua_bytes = (out_dir / "SnapshotData.lua").stat().st_size
+            self.assertGreater(lua_bytes, 0)
+            self.assertEqual(res_ok["export_bytes"], lua_bytes)
+            self.assertEqual(
+                res_ok["message"],
+                f"Snapshot is set up correctly! Pulled 2 items across 1 house(s) "
+                f"and wrote SnapshotData.lua ({lua_bytes} bytes). Type /reload in WoW.",
+            )
+            self.assertEqual(len(seen_args), 1)
+            self.assertTrue(getattr(seen_args[0], "force"))
+            self.assertFalse(getattr(seen_args[0], "no_export"))
+            self.assertEqual(getattr(seen_args[0], "source"), "blizzard")
+            self.assertTrue(any("Snapshot is set up correctly!" in line for line in logs_ok))
 
 
 if __name__ == "__main__":
