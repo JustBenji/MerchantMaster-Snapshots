@@ -295,9 +295,25 @@
     padding: 5px 12px;
     cursor: pointer;
     flex-shrink: 0;
-    transition: background 120ms ease;
+    transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
   }
-  .mini-btn:hover { background: rgba(255, 255, 255, 0.13); }
+  .mini-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.13); }
+  .mini-btn:disabled { opacity: 0.42; cursor: default; }
+
+  .danger-btn {
+    border-color: rgba(255, 69, 58, 0.32);
+    color: #ff8a82;
+    background: rgba(255, 69, 58, 0.08);
+  }
+  .danger-btn:hover:not(:disabled) {
+    background: rgba(255, 69, 58, 0.16);
+    border-color: rgba(255, 69, 58, 0.48);
+  }
+  .danger-btn.armed, .danger-btn.armed:hover:not(:disabled) {
+    background: var(--red);
+    border-color: var(--red);
+    color: #ffffff;
+  }
 
   .switch {
     position: relative;
@@ -434,6 +450,13 @@
           <span class="switch-knob"></span>
         </button>
       </div>
+      <div class="row">
+        <div class="row-left">
+          <div class="row-label">Clean Up Database</div>
+          <div class="row-sub" id="cleanupSub">Empty · Ready for a fresh sync</div>
+        </div>
+        <button class="mini-btn danger-btn" id="cleanupBtn" type="button">Clean Up</button>
+      </div>
     </section>
 
     <footer class="footer">
@@ -452,6 +475,16 @@
 (function() {
   const $ = (id) => document.getElementById(id);
   let currentState = null;
+  let cleanupArmed = false;
+  let cleanupArmTimer = null;
+
+  function disarmCleanup() {
+    cleanupArmed = false;
+    if (cleanupArmTimer) {
+      clearTimeout(cleanupArmTimer);
+      cleanupArmTimer = null;
+    }
+  }
 
   function applyPreviewMode(mode) {
     const samples = {
@@ -466,9 +499,28 @@
         wow_display: "...\\_forever_\\Interface\\AddOns",
         auto_sync: true,
         autostart: true,
+        has_local_data: true,
+        cleanup_sub: "Sync DB: 248.45 MB · WoW pack: 8.39 MB",
         details_text: "Synced data: 8.39 MB · 12 EU Realms · Last pull: 0 KB (nothing new)",
         next_check_label: "Next check in 14m",
-        version_label: "v2.1.0",
+        version_label: "v2.1.1",
+      },
+      cleaned: {
+        status: "setup",
+        title: "Database Cleaned",
+        subtitle: "Local Sync database and WoW snapshot folder cleared. Click Sync Now to pull everything fresh.",
+        hint: "Zero API keys needed.",
+        primary_label: "Sync Now",
+        primary_action: "sync",
+        busy: false,
+        wow_display: "...\\_forever_\\Interface\\AddOns",
+        auto_sync: true,
+        autostart: true,
+        has_local_data: false,
+        cleanup_sub: "Empty · Ready for a fresh sync",
+        details_text: "Synced file: 0 KB · Last pull: 0 KB",
+        next_check_label: "Paused until you click Sync Now",
+        version_label: "v2.1.1",
       },
       setup: {
         status: "setup",
@@ -481,9 +533,11 @@
         wow_display: "Not found automatically",
         auto_sync: true,
         autostart: false,
+        has_local_data: false,
+        cleanup_sub: "Empty · Ready for a fresh sync",
         details_text: "No data synced yet",
         next_check_label: "Waiting for WoW folder",
-        version_label: "v2.1.0",
+        version_label: "v2.1.1",
       },
       syncing: {
         status: "syncing",
@@ -496,12 +550,26 @@
         wow_display: "...\\_forever_\\Interface\\AddOns",
         auto_sync: true,
         autostart: true,
+        has_local_data: true,
+        cleanup_sub: "Sync DB: 248.45 MB · WoW pack: 8.39 MB",
         details_text: "Synced data: 8.39 MB · Checking...",
         next_check_label: "Checking now",
-        version_label: "v2.1.0",
+        version_label: "v2.1.1",
       }
     };
     return samples[mode] || null;
+  }
+
+  function renderCleanupButton(st) {
+    const btn = $("cleanupBtn");
+    const canClean = !!(st && !st.busy && st.has_local_data);
+    if (!canClean) disarmCleanup();
+    btn.disabled = !canClean;
+    btn.classList.toggle("armed", cleanupArmed && canClean);
+    btn.textContent = cleanupArmed && canClean ? "Confirm Clean" : (st && st.has_local_data ? "Clean Up" : "Empty");
+    $("cleanupSub").textContent = cleanupArmed && canClean
+      ? "Click again to clear Sync DB & WoW snapshot folder"
+      : (st && st.cleanup_sub ? st.cleanup_sub : "Empty · Ready for a fresh sync");
   }
 
   function renderState(st) {
@@ -527,6 +595,7 @@
     $("autoSyncSub").textContent = st.auto_sync
       ? "Every 15 min · Ultra-light check"
       : "Paused · Manual sync only";
+    renderCleanupButton(st);
     $("detailsStats").textContent = st.details_text || "Synced data: —";
     $("nextCheckLabel").textContent = st.next_check_label || "";
     if (st.version_label) $("badgeVersion").textContent = st.version_label;
@@ -543,6 +612,7 @@
   }
 
   $("primaryBtn").addEventListener("click", () => {
+    disarmCleanup();
     if (currentState && currentState.primary_action === "choose_folder") {
       callApi("choose_wow_folder");
     } else {
@@ -553,6 +623,21 @@
   $("autoSyncSwitch").addEventListener("click", () => callApi("toggle_auto_sync"));
   $("autostartSwitch").addEventListener("click", () => callApi("toggle_autostart"));
   $("rebuildBtn").addEventListener("click", () => callApi("force_rebuild"));
+  $("cleanupBtn").addEventListener("click", () => {
+    if (!currentState || currentState.busy || !currentState.has_local_data) return;
+    if (!cleanupArmed) {
+      cleanupArmed = true;
+      renderCleanupButton(currentState);
+      cleanupArmTimer = setTimeout(() => {
+        disarmCleanup();
+        if (currentState) renderCleanupButton(currentState);
+      }, 5000);
+      return;
+    }
+    disarmCleanup();
+    renderCleanupButton(currentState);
+    callApi("cleanup_database");
+  });
   $("detailsBtn").addEventListener("click", () => {
     const panel = $("detailsPanel");
     const open = !panel.classList.contains("open");

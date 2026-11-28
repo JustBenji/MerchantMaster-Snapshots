@@ -238,8 +238,12 @@ class SnapshotDB:
         self.conn = sqlite3.connect(
             str(self.db_path), timeout=self.CONNECT_TIMEOUT_S
         )
-        self.conn.row_factory = sqlite3.Row
-        self._init_db()
+        try:
+            self.conn.row_factory = sqlite3.Row
+            self._init_db()
+        except BaseException:
+            self.conn.close()
+            raise
 
     def _init_db(self) -> None:
         self.conn.execute(f"PRAGMA busy_timeout={self.BUSY_TIMEOUT_MS};")

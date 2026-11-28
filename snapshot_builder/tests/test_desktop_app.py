@@ -131,3 +131,73 @@ class TestDesktopSyncApp(unittest.TestCase):
             self.assertIn("com.merchantmaster.syncapp", plist_file.read_text(encoding="utf-8"))
             set_autostart_enabled(False, platform="darwin", home=fake_home)
             self.assertFalse(get_autostart_enabled(platform="darwin", home=fake_home))
+
+    def test_cleanup_database_wipes_sync_files_pauses_auto_and_resyncs_fresh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "snapshots.sqlite3"
+            wal_path = Path(f"{db_path}-wal")
+            shm_path = Path(f"{db_path}-shm")
+            cfg_path = tmp_path / "runner_config.json"
+            cfg_path.write_text('{"sync_mode":"github"}', encoding="utf-8")
+
+            wow_root = tmp_path / "World of Warcraft"
+            addons = wow_root / "_forever_" / "Interface" / "AddOns"
+            mm_addon = addons / "MerchantMaster"
+            mm_addon.mkdir(parents=True)
+            (mm_addon / "MerchantMaster.toc").write_text("## Title: MerchantMaster\n", encoding="utf-8")
+
+            from snapshot_builder.db import SnapshotDB
+
+            sync_dir = addons / "MerchantMaster_Snapshots"
+            sync_dir.mkdir(parents=True)
+            (sync_dir / "SnapshotData.lua").write_bytes(b"-- stale data\n" * 200)
+            with SnapshotDB(db_path):
+                pass
+            wal_path.write_bytes(b"wal" * 512)
+            shm_path.write_bytes(b"shm" * 128)
+
+            calls: list[bool] = []
+
+            def fake_sync(db, repo, tag, out_dir, catalog_path=None, force=False, **_kw):
+                calls.append(force)
+                (Path(out_dir) / "SnapshotData.lua").write_bytes(b"-- fresh sync\n" * 300)
+                return {
+                    "ok": True,
+                    "not_modified": False,
+                    "bytes_downloaded": 48000,
+                    "export_skipped": False,
+                }
+
+            ctrl = SyncAppController(
+                db_path=db_path,
+                out_dir=sync_dir,
+                runner_config_path=cfg_path,
+                autostart_checker=lambda: False,
+                autostart_setter=lambda _v: True,
+                sync_fn=fake_sync,
+            )
+            st_before = ctrl.get_state()
+            self.assertTrue(st_before["has_local_data"])
+            self.assertEqual(st_before["status"], "in_sync")
+
+            st_clean = ctrl.cleanup_database()
+            self.assertFalse(db_path.exists())
+            self.assertFalse(wal_path.exists())
+            self.assertFalse(shm_path.exists())
+            self.assertFalse(sync_dir.exists())
+            self.assertTrue(cfg_path.is_file())
+            self.assertTrue((mm_addon / "MerchantMaster.toc").is_file())
+            self.assertFalse(st_clean["has_local_data"])
+            self.assertEqual(st_clean["title"], "Database Cleaned")
+            self.assertEqual(st_clean["status"], "setup")
+            self.assertTrue(ctrl._cleaned_waiting)
+
+            # Manual Sync Now recreates everything fresh and restores In Sync
+            st_resync = ctrl.sync_once(force=False)
+            self.assertEqual(calls, [False])
+            self.assertFalse(ctrl._cleaned_waiting)
+            self.assertTrue(st_resync["has_local_data"])
+            self.assertEqual(st_resync["status"], "in_sync")
+            self.assertEqual(st_resync["title"], "In Sync")
+            self.assertTrue((sync_dir / "SnapshotData.lua").is_file())

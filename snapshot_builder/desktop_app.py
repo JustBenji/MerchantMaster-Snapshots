@@ -6,6 +6,7 @@ import argparse
 import os
 from pathlib import Path
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -31,7 +32,7 @@ from .github_sync import pull_from_github
 from .lua_exporter import ensure_companion_addon_files
 
 APP_NAME = "MerchantMasterSync"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 DEFAULT_INTERVAL_MINUTES = 15
 _AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -255,12 +256,31 @@ class SyncAppController:
         self._next_check_at: Optional[float] = None
         self._last_download_human = "0 KB"
         self._last_not_modified = False
-        self._export_human = "—"
+        self._export_human = "0 KB"
+        self._db_human = "0 KB"
         self._realm_count = 0
+        self._cleaned_waiting = False
 
         self._hydrate_existing_state()
 
+    def _measure_db_bytes(self) -> int:
+        total = 0
+        for p in (
+            self.db_path,
+            Path(f"{self.db_path}-wal"),
+            Path(f"{self.db_path}-shm"),
+            Path(f"{self.db_path}-journal"),
+        ):
+            try:
+                if p.is_file():
+                    total += int(p.stat().st_size)
+            except OSError:
+                pass
+        return total
+
     def _hydrate_existing_state(self) -> None:
+        self._export_human = "0 KB"
+        self._realm_count = 0
         if self.out_dir is not None:
             lua_file = self.out_dir / "SnapshotData.lua"
             if lua_file.is_file():
@@ -270,6 +290,8 @@ class SyncAppController:
                     self._last_data_at = st.st_mtime
                 except OSError:
                     pass
+        db_bytes = self._measure_db_bytes()
+        self._db_human = format_bytes_decimal(db_bytes) if db_bytes > 0 else "0 KB"
         if self.db_path.is_file():
             try:
                 with SnapshotDB(self.db_path) as db:
@@ -346,6 +368,13 @@ class SyncAppController:
                 hint = "Open WoW or type /reload to load your latest prices."
                 primary_label = "Sync Now"
                 primary_action = "sync"
+            elif self._cleaned_waiting:
+                status = "setup"
+                title = "Database Cleaned"
+                subtitle = "Local Sync database and WoW snapshot folder cleared. Click Sync Now to pull everything fresh."
+                hint = "Zero API keys needed."
+                primary_label = "Sync Now"
+                primary_action = "sync"
             else:
                 status = "setup"
                 title = "Ready to Sync"
@@ -359,6 +388,8 @@ class SyncAppController:
                 next_label = "Waiting for WoW folder"
             elif self._busy:
                 next_label = "Checking now"
+            elif self._cleaned_waiting and not has_lua:
+                next_label = "Paused until you click Sync Now"
             elif self.auto_sync:
                 if self._next_check_at:
                     rem_min = max(1, int(round(max(0.0, self._next_check_at - time.time()) / 60.0)))
@@ -367,6 +398,12 @@ class SyncAppController:
                     next_label = f"Auto-checks every {self.interval_minutes}m"
 
             realm_txt = f"{self._realm_count} EU Realms · " if self._realm_count > 0 else ""
+            has_local_data = bool(has_lua or self.db_path.is_file())
+            cleanup_sub = (
+                f"Sync DB: {self._db_human} · WoW pack: {self._export_human}"
+                if has_local_data
+                else "Empty · Ready for a fresh sync"
+            )
             details_text = (
                 f"Synced file: {self._export_human} · {realm_txt}"
                 f"Last pull: {self._last_download_human}"
@@ -383,6 +420,8 @@ class SyncAppController:
                 "wow_display": shorten_wow_path(self.out_dir),
                 "auto_sync": self.auto_sync,
                 "autostart": autostart_on,
+                "has_local_data": has_local_data,
+                "cleanup_sub": cleanup_sub,
                 "details_text": details_text,
                 "next_check_label": next_label,
                 "version_label": f"v{APP_VERSION}",
@@ -422,6 +461,7 @@ class SyncAppController:
             with self._state_lock:
                 self._busy = True
                 self._error_text = ""
+                self._cleaned_waiting = False
             self._notify()
 
             ensure_companion_addon_files(self.out_dir)
@@ -448,6 +488,8 @@ class SyncAppController:
             self._last_not_modified = bool(res.get("not_modified"))
             dl_bytes = int(res.get("bytes_downloaded") or 0)
             self._last_download_human = "0 KB (up to date)" if dl_bytes == 0 else format_bytes_decimal(dl_bytes)
+            db_bytes = self._measure_db_bytes()
+            self._db_human = format_bytes_decimal(db_bytes) if db_bytes > 0 else "0 KB"
             lua_file = self.out_dir / "SnapshotData.lua"
             if lua_file.is_file():
                 st = lua_file.stat()
@@ -464,15 +506,63 @@ class SyncAppController:
             self._lock.release()
         return self._notify()
 
+    def cleanup_database(self) -> Dict[str, Any]:
+        """Remove local Sync DB files and WoW MerchantMaster_Snapshots pack cleanly."""
+        if not self._lock.acquire(blocking=False):
+            return self.get_state()
+        try:
+            with self._state_lock:
+                self._busy = True
+                self._error_text = ""
+            self._notify()
+
+            for p in (
+                self.db_path,
+                Path(f"{self.db_path}-wal"),
+                Path(f"{self.db_path}-shm"),
+                Path(f"{self.db_path}-journal"),
+            ):
+                if p.is_file():
+                    p.unlink()
+
+            if (
+                self.out_dir is not None
+                and self.out_dir.name.lower() == "merchantmaster_snapshots"
+                and self.out_dir.exists()
+            ):
+                shutil.rmtree(self.out_dir)
+
+            self._last_checked_at = None
+            self._last_data_at = None
+            self._next_check_at = None
+            self._last_not_modified = False
+            self._last_download_human = "0 KB"
+            self._export_human = "0 KB"
+            self._db_human = "0 KB"
+            self._realm_count = 0
+            self._cleaned_waiting = True
+        except Exception as exc:
+            self._error_text = _friendly_error_message(exc)
+        finally:
+            with self._state_lock:
+                self._busy = False
+            self._lock.release()
+        return self._notify()
+
     def start_background_loop(self, sync_immediately: bool = True) -> None:
         if self._worker_thread is not None and self._worker_thread.is_alive():
             return
 
         def _loop() -> None:
-            if sync_immediately and self.out_dir is not None and not self._stop_event.is_set():
+            if (
+                sync_immediately
+                and self.out_dir is not None
+                and not self._cleaned_waiting
+                and not self._stop_event.is_set()
+            ):
                 self.sync_once(force=False)
             while not self._stop_event.wait(30.0):
-                if not self.auto_sync or self.out_dir is None:
+                if not self.auto_sync or self.out_dir is None or self._cleaned_waiting:
                     continue
                 if self._next_check_at is None or time.time() >= self._next_check_at:
                     self.sync_once(force=False)
@@ -500,6 +590,10 @@ class _BridgeApi:
 
     def force_rebuild(self) -> Dict[str, Any]:
         threading.Thread(target=self._ctrl.sync_once, kwargs={"force": True}, daemon=True).start()
+        return self._ctrl.get_state()
+
+    def cleanup_database(self) -> Dict[str, Any]:
+        threading.Thread(target=self._ctrl.cleanup_database, daemon=True).start()
         return self._ctrl.get_state()
 
     def toggle_auto_sync(self) -> Dict[str, Any]:
@@ -645,7 +739,7 @@ def _run_desktop_gui(args: argparse.Namespace) -> int:
         url=ui_file.as_uri(),
         js_api=api,
         width=500,
-        height=600,
+        height=652,
         resizable=False,
         background_color="#111215",
         hidden=bool(args.minimized),
