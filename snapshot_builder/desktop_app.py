@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import inspect
+import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import socket
@@ -29,11 +32,15 @@ from .config import (
     save_runner_config,
 )
 from .db import SnapshotDB
-from .github_sync import pull_from_github
-from .lua_exporter import ensure_companion_addon_files
+from .github_sync import pull_prebuilt_lua_from_github
+from .lua_exporter import (
+    clear_snapshot_lua_data,
+    ensure_companion_addon_files,
+    is_snapshot_lua_populated,
+)
 
 APP_NAME = "MerchantMasterSync"
-APP_VERSION = "2.1.3"
+APP_VERSION = "2.2.0"
 DEFAULT_INTERVAL_MINUTES = 15
 _AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -366,6 +373,7 @@ class SyncAppController:
 
         explicit_db = db_path if db_path is not None else (cfg.get("db_path") or None)
         self.db_path = Path(explicit_db) if explicit_db else resolve_default_db_path()
+        self._state_path = self.db_path.parent / "sync_state.json"
 
         raw_out = out_dir if out_dir is not None else (cfg.get("out_dir") or None)
         if raw_out:
@@ -377,7 +385,7 @@ class SyncAppController:
         self.auto_sync = bool(cfg.get("desktop_auto_sync", True))
         self._autostart_checker = autostart_checker or get_autostart_enabled
         self._autostart_setter = autostart_setter or set_autostart_enabled
-        self._sync_fn = sync_fn or pull_from_github
+        self._sync_fn = sync_fn or pull_prebuilt_lua_from_github
         self._on_state_change = on_state_change
 
         self._lock = threading.Lock()
@@ -414,30 +422,55 @@ class SyncAppController:
                 pass
         return total
 
+    def _remove_legacy_db_files(self) -> None:
+        for p in (
+            self.db_path,
+            Path(f"{self.db_path}-wal"),
+            Path(f"{self.db_path}-shm"),
+            Path(f"{self.db_path}-journal"),
+        ):
+            try:
+                if p.is_file():
+                    p.unlink()
+            except OSError:
+                pass
+
+    def _count_realms_from_state_or_lua(self, lua_file: Optional[Path]) -> int:
+        if self._state_path.is_file():
+            try:
+                st = json.loads(self._state_path.read_text(encoding="utf-8"))
+                cnt = int(st.get("realm_count") or 0)
+                if cnt > 0:
+                    return cnt
+            except Exception:
+                pass
+        if lua_file is not None and is_snapshot_lua_populated(lua_file):
+            try:
+                raw = lua_file.read_bytes()
+                return len(re.findall(rb'LoadSnapshots\("META",\s*"[^"]+"', raw))
+            except OSError:
+                pass
+        return 0
+
     def _hydrate_existing_state(self) -> None:
         self._export_human = "0 KB"
         self._realm_count = 0
+        self._last_data_at = None
         if self.out_dir is not None:
             lua_file = self.out_dir / "SnapshotData.lua"
-            if lua_file.is_file():
+            if is_snapshot_lua_populated(lua_file):
                 try:
                     st = lua_file.stat()
                     self._export_human = format_bytes_decimal(st.st_size)
                     self._last_data_at = st.st_mtime
                 except OSError:
                     pass
+                self._realm_count = self._count_realms_from_state_or_lua(lua_file)
+                self._cleaned_waiting = False
+            elif lua_file.is_file():
+                self._cleaned_waiting = True
         db_bytes = self._measure_db_bytes()
         self._db_human = format_bytes_decimal(db_bytes) if db_bytes > 0 else "0 KB"
-        if self.db_path.is_file():
-            try:
-                with SnapshotDB(self.db_path) as db:
-                    rows = db.conn.execute(
-                        "SELECT COUNT(DISTINCT economy_key) FROM item_latest"
-                    ).fetchone()
-                    if rows:
-                        self._realm_count = int(rows[0] or 0)
-            except Exception:
-                pass
 
     def _persist_config(self) -> None:
         cfg = load_runner_config(self._cfg_path)
@@ -467,7 +500,7 @@ class SyncAppController:
             except Exception:
                 autostart_on = False
 
-            has_lua = bool(self.out_dir is not None and (self.out_dir / "SnapshotData.lua").is_file())
+            has_lua = bool(self.out_dir is not None and is_snapshot_lua_populated(self.out_dir / "SnapshotData.lua"))
             if self._busy:
                 status = "syncing"
                 title = "Syncing..."
@@ -507,7 +540,7 @@ class SyncAppController:
             elif self._cleaned_waiting:
                 status = "setup"
                 title = "Database Deleted"
-                subtitle = "Local Sync database and WoW snapshot folder deleted. Click Sync Now to pull everything fresh."
+                subtitle = "Price data cleared (add-on kept intact). Click Sync Now to pull fresh prices."
                 hint = "Zero API keys needed."
                 primary_label = "Sync Now"
                 primary_action = "sync"
@@ -534,12 +567,14 @@ class SyncAppController:
                     next_label = f"Auto-checks every {self.interval_minutes}m"
 
             realm_txt = f"{self._realm_count} EU Realms · " if self._realm_count > 0 else ""
-            has_local_data = bool(has_lua or self.db_path.is_file())
-            cleanup_sub = (
-                f"Sync DB: {self._db_human} · WoW pack: {self._export_human}"
-                if has_local_data
-                else "Empty · Ready for a fresh sync"
-            )
+            db_bytes = self._measure_db_bytes()
+            has_local_data = bool(has_lua or db_bytes > 0)
+            if not has_local_data:
+                cleanup_sub = "Empty · Ready for a fresh sync"
+            elif db_bytes > 0:
+                cleanup_sub = f"Sync DB: {self._db_human} · WoW pack: {self._export_human}"
+            else:
+                cleanup_sub = f"WoW price pack: {self._export_human} · No local DB"
             details_text = (
                 f"Synced file: {self._export_human} · {realm_txt}"
                 f"Last pull: {self._last_download_human}"
@@ -603,22 +638,36 @@ class SyncAppController:
 
             ensure_companion_addon_files(self.out_dir)
             catalog_path = resolve_default_catalog_path(self.out_dir.parent)
-            with SnapshotDB(self.db_path) as db:
+            sync_params = inspect.signature(self._sync_fn).parameters
+            if "db" in sync_params:
+                with SnapshotDB(self.db_path) as db:
+                    res = self._sync_fn(
+                        db=db,
+                        repo=self.repo,
+                        tag=self.tag,
+                        out_dir=self.out_dir,
+                        catalog_path=catalog_path,
+                        force=force,
+                        retention_days=self.retention_days,
+                        max_export_bytes=self.max_export_bytes,
+                    )
+            else:
                 res = self._sync_fn(
-                    db=db,
+                    out_dir=self.out_dir,
+                    state_path=self._state_path,
                     repo=self.repo,
                     tag=self.tag,
-                    out_dir=self.out_dir,
-                    catalog_path=catalog_path,
                     force=force,
-                    retention_days=self.retention_days,
-                    max_export_bytes=self.max_export_bytes,
+                    interval_minutes=self.interval_minutes,
                 )
-                rows = db.conn.execute(
-                    "SELECT COUNT(DISTINCT economy_key) FROM item_latest"
-                ).fetchone()
-                if rows and rows[0]:
-                    self._realm_count = int(rows[0])
+                self._remove_legacy_db_files()
+
+            lua_file = self.out_dir / "SnapshotData.lua"
+            rc = int(res.get("realm_count") or 0)
+            if rc > 0:
+                self._realm_count = rc
+            elif self._realm_count <= 0:
+                self._realm_count = self._count_realms_from_state_or_lua(lua_file)
 
             now_val = time.time()
             self._last_checked_at = now_val
@@ -627,8 +676,7 @@ class SyncAppController:
             self._last_download_human = "0 KB (up to date)" if dl_bytes == 0 else format_bytes_decimal(dl_bytes)
             db_bytes = self._measure_db_bytes()
             self._db_human = format_bytes_decimal(db_bytes) if db_bytes > 0 else "0 KB"
-            lua_file = self.out_dir / "SnapshotData.lua"
-            if lua_file.is_file():
+            if is_snapshot_lua_populated(lua_file):
                 st = lua_file.stat()
                 self._export_human = format_bytes_decimal(st.st_size)
                 if not res.get("not_modified") or self._last_data_at is None:
@@ -644,7 +692,7 @@ class SyncAppController:
         return self._notify()
 
     def cleanup_database(self) -> Dict[str, Any]:
-        """Remove local Sync DB files and WoW MerchantMaster_Snapshots pack cleanly."""
+        """Clear SnapshotData.lua price data and legacy DB files while keeping the add-on intact."""
         if not self._lock.acquire(blocking=False):
             return self.get_state()
         try:
@@ -653,21 +701,17 @@ class SyncAppController:
                 self._error_text = ""
             self._notify()
 
-            for p in (
-                self.db_path,
-                Path(f"{self.db_path}-wal"),
-                Path(f"{self.db_path}-shm"),
-                Path(f"{self.db_path}-journal"),
-            ):
-                if p.is_file():
-                    p.unlink()
+            self._remove_legacy_db_files()
+            try:
+                self._state_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
             if (
                 self.out_dir is not None
                 and self.out_dir.name.lower() == "merchantmaster_snapshots"
-                and self.out_dir.exists()
             ):
-                shutil.rmtree(self.out_dir)
+                clear_snapshot_lua_data(self.out_dir)
 
             self._last_checked_at = None
             self._last_data_at = None
@@ -715,14 +759,33 @@ class SyncAppController:
         remove_database: bool = False,
         recycle_self_fn: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
-        """Turn off login autostart, optionally delete Sync DB/WoW pack, and trash self."""
+        """Turn off login autostart, optionally delete Sync pack folder, and trash self."""
         self.stop()
         try:
             self._autostart_setter(False)
         except Exception:
             pass
         if remove_database:
-            self.cleanup_database()
+            self._remove_legacy_db_files()
+            try:
+                self._state_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if (
+                self.out_dir is not None
+                and self.out_dir.name.lower() == "merchantmaster_snapshots"
+                and self.out_dir.exists()
+            ):
+                shutil.rmtree(self.out_dir)
+            self._last_checked_at = None
+            self._last_data_at = None
+            self._next_check_at = None
+            self._last_not_modified = False
+            self._last_download_human = "0 KB"
+            self._export_human = "0 KB"
+            self._db_human = "0 KB"
+            self._realm_count = 0
+            self._cleaned_waiting = False
 
         if recycle_self_fn is not None:
             scheduled = bool(recycle_self_fn())

@@ -399,7 +399,7 @@ print("LUA51_SYSTEM_OK")
         self.assertEqual(toc_file.read_text(encoding="ascii"), COMPANION_TOC_CONTENT)
         self.assertEqual(lua_file.read_text(encoding="ascii"), COMPANION_LUA_CONTENT)
         self.assertIn("## LoadOnDemand: 1", COMPANION_TOC_CONTENT)
-        self.assertIn("## Group: MerchantMaster", COMPANION_TOC_CONTENT)
+        self.assertNotIn("## Group: MerchantMaster", COMPANION_TOC_CONTENT)
         self.assertIn("## Author: JustBenji", COMPANION_TOC_CONTENT)
 
         self.assertTrue(LUA_EXE.is_file(), f"lua.exe missing at {LUA_EXE}")

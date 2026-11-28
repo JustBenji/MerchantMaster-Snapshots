@@ -35,12 +35,17 @@ COMPANION_TOC_CONTENT = """## Interface: 16001
 ## Author: JustBenji
 ## Version: 1.0.0
 ## Dependencies: MerchantMaster
-## Group: MerchantMaster
 ## LoadOnDemand: 1
 
 MerchantMaster_Snapshots.lua
 SnapshotData.lua
 """
+
+EMPTY_SNAPSHOT_LUA_MARKER = 'LoadSnapshots("CLEARED"'
+EMPTY_SNAPSHOT_LUA_CONTENT = (
+    "-- MerchantMaster Snapshots database cleared by MerchantMasterSync.\n"
+    'select(2, ...).LoadSnapshots("CLEARED", "_global", "1")\n'
+)
 
 COMPANION_LUA_CONTENT = r"""local _, ns = ...
 
@@ -264,6 +269,29 @@ def ensure_companion_addon_files(out_dir: Path) -> None:
         atomic_write_ascii(toc_path, COMPANION_TOC_CONTENT)
     if not lua_path.is_file() or lua_path.read_bytes() != lua_bytes:
         atomic_write_ascii(lua_path, COMPANION_LUA_CONTENT)
+
+
+def is_snapshot_lua_populated(lua_path: Path) -> bool:
+    """Return True when SnapshotData.lua exists on disk and contains real snapshot data."""
+    try:
+        if not lua_path.is_file():
+            return False
+        size = int(lua_path.stat().st_size)
+        with open(lua_path, "rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return False
+    if EMPTY_SNAPSHOT_LUA_MARKER.encode("ascii") in head:
+        return False
+    return size > 256
+
+
+def clear_snapshot_lua_data(out_dir: Path) -> Path:
+    """Clear price data inside SnapshotData.lua while keeping the WoW companion add-on intact."""
+    ensure_companion_addon_files(out_dir)
+    lua_path = out_dir / "SnapshotData.lua"
+    atomic_write_ascii(lua_path, EMPTY_SNAPSHOT_LUA_CONTENT)
+    return lua_path
 
 
 def atomic_write_ascii(

@@ -186,11 +186,23 @@ class TestDesktopSyncApp(unittest.TestCase):
             self.assertFalse(db_path.exists())
             self.assertFalse(wal_path.exists())
             self.assertFalse(shm_path.exists())
-            self.assertFalse(sync_dir.exists())
+            self.assertTrue(sync_dir.is_dir())
+            self.assertTrue((sync_dir / "MerchantMaster_Snapshots.toc").is_file())
+            self.assertTrue((sync_dir / "MerchantMaster_Snapshots.lua").is_file())
+            self.assertTrue((sync_dir / "SnapshotData.lua").is_file())
+            self.assertIn(
+                'LoadSnapshots("CLEARED"',
+                (sync_dir / "SnapshotData.lua").read_text(encoding="ascii"),
+            )
+            self.assertNotIn(
+                "## Group: MerchantMaster",
+                (sync_dir / "MerchantMaster_Snapshots.toc").read_text(encoding="ascii"),
+            )
             self.assertTrue(cfg_path.is_file())
             self.assertTrue((mm_addon / "MerchantMaster.toc").is_file())
             self.assertFalse(st_clean["has_local_data"])
             self.assertEqual(st_clean["title"], "Database Deleted")
+            self.assertIn("add-on kept intact", st_clean["subtitle"])
             self.assertEqual(st_clean["status"], "setup")
             self.assertTrue(ctrl._cleaned_waiting)
 
@@ -202,6 +214,58 @@ class TestDesktopSyncApp(unittest.TestCase):
             self.assertEqual(st_resync["status"], "in_sync")
             self.assertEqual(st_resync["title"], "In Sync")
             self.assertTrue((sync_dir / "SnapshotData.lua").is_file())
+            self.assertNotIn(
+                'LoadSnapshots("CLEARED"',
+                (sync_dir / "SnapshotData.lua").read_text(encoding="ascii"),
+            )
+
+    def test_controller_direct_sync_removes_legacy_db_and_reports_no_local_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "snapshots.sqlite3"
+            wal_path = Path(f"{db_path}-wal")
+            shm_path = Path(f"{db_path}-shm")
+            db_path.write_bytes(b"legacy-sqlite-data" * 100)
+            wal_path.write_bytes(b"wal" * 50)
+            shm_path.write_bytes(b"shm" * 50)
+            cfg_path = tmp_path / "runner_config.json"
+
+            wow_root = tmp_path / "World of Warcraft"
+            sync_dir = wow_root / "_forever_" / "Interface" / "AddOns" / "MerchantMaster_Snapshots"
+            sync_dir.mkdir(parents=True)
+
+            def fake_prebuilt_sync(out_dir, state_path, repo, tag, force=False, interval_minutes=15):
+                lua_body = (
+                    b"-- header\n"
+                    b'select(2, ...).LoadSnapshots("META", "Normal-Horde", [[return {itemCount=10}]])\n'
+                    b'select(2, ...).LoadSnapshots("META", "Normal-Alliance", [[return {itemCount=8}]])\n'
+                ) + (b"-- pad\n" * 60)
+                (Path(out_dir) / "SnapshotData.lua").write_bytes(lua_body)
+                Path(state_path).write_text('{"realm_count":2}', encoding="utf-8")
+                return {
+                    "ok": True,
+                    "not_modified": False,
+                    "bytes_downloaded": 4096,
+                    "export_bytes": len(lua_body),
+                    "export_skipped": False,
+                    "realm_count": 2,
+                }
+
+            ctrl = SyncAppController(
+                db_path=db_path,
+                out_dir=sync_dir,
+                runner_config_path=cfg_path,
+                autostart_checker=lambda: False,
+                autostart_setter=lambda _v: True,
+                sync_fn=fake_prebuilt_sync,
+            )
+            st = ctrl.sync_once(force=False)
+            self.assertFalse(db_path.exists())
+            self.assertFalse(wal_path.exists())
+            self.assertFalse(shm_path.exists())
+            self.assertEqual(st["status"], "in_sync")
+            self.assertIn("2 EU Realms", st["subtitle"])
+            self.assertIn("No local DB", st["cleanup_sub"])
 
     def test_resolve_self_recycle_target_guards_and_macos_bundle(self) -> None:
         self.assertIsNone(

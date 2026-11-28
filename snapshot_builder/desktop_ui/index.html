@@ -637,16 +637,16 @@
         auto_sync: true,
         autostart: true,
         has_local_data: true,
-        cleanup_sub: "Sync DB: 248.45 MB · WoW pack: 8.39 MB",
+        cleanup_sub: "WoW price pack: 8.39 MB · No local DB",
         trash_label: "Recycle Bin",
-        details_text: "Synced data: 8.39 MB · 12 EU Realms · Last pull: 0 KB (nothing new)",
+        details_text: "Synced file: 8.39 MB · 12 EU Realms · Last pull: 0 KB (up to date)",
         next_check_label: "Next check in 14m",
-        version_label: "v2.1.3",
+        version_label: "v2.2.0",
       },
       cleaned: {
         status: "setup",
         title: "Database Deleted",
-        subtitle: "Local Sync database and WoW snapshot folder deleted. Click Sync Now to pull everything fresh.",
+        subtitle: "Price data cleared (add-on kept intact). Click Sync Now to pull fresh prices.",
         hint: "Zero API keys needed.",
         primary_label: "Sync Now",
         primary_action: "sync",
@@ -659,7 +659,7 @@
         trash_label: "Recycle Bin",
         details_text: "Synced file: 0 KB · Last pull: 0 KB",
         next_check_label: "Paused until you click Sync Now",
-        version_label: "v2.1.3",
+        version_label: "v2.2.0",
       },
       uninstall: {
         status: "in_sync",
@@ -673,11 +673,11 @@
         auto_sync: true,
         autostart: true,
         has_local_data: true,
-        cleanup_sub: "Sync DB: 248.45 MB · WoW pack: 8.39 MB",
+        cleanup_sub: "WoW price pack: 8.39 MB · No local DB",
         trash_label: "Recycle Bin",
-        details_text: "Synced data: 8.39 MB · 12 EU Realms · Last pull: 0 KB (nothing new)",
+        details_text: "Synced file: 8.39 MB · 12 EU Realms · Last pull: 0 KB (up to date)",
         next_check_label: "Next check in 14m",
-        version_label: "v2.1.3",
+        version_label: "v2.2.0",
         open_uninstall: true,
       },
       setup: {
@@ -696,7 +696,7 @@
         trash_label: "Recycle Bin",
         details_text: "No data synced yet",
         next_check_label: "Waiting for WoW folder",
-        version_label: "v2.1.3",
+        version_label: "v2.2.0",
       },
       syncing: {
         status: "syncing",
@@ -710,11 +710,11 @@
         auto_sync: true,
         autostart: true,
         has_local_data: true,
-        cleanup_sub: "Sync DB: 248.45 MB · WoW pack: 8.39 MB",
+        cleanup_sub: "WoW price pack: 8.39 MB · No local DB",
         trash_label: "Recycle Bin",
-        details_text: "Synced data: 8.39 MB · Checking...",
+        details_text: "Synced file: 8.39 MB · Checking...",
         next_check_label: "Checking now",
-        version_label: "v2.1.3",
+        version_label: "v2.2.0",
       }
     };
     return samples[mode] || null;
@@ -806,8 +806,8 @@
     const hasData = !!currentState.has_local_data;
     $("removeDbCheck").checked = hasData;
     $("uninstallDbSub").textContent = hasData
-      ? `${currentState.cleanup_sub}. Your main MerchantMaster add-on stays safe.`
-      : "No local Sync database found right now. Your main MerchantMaster add-on stays safe.";
+      ? `Removes the MerchantMaster_Snapshots add-on folder (${currentState.cleanup_sub}). Your main MerchantMaster add-on stays safe.`
+      : "No price data found right now. Checked removes the MerchantMaster_Snapshots folder; main MerchantMaster stays safe.";
     $("confirmUninstallBtn").disabled = false;
     $("confirmUninstallBtn").textContent = "Uninstall";
     $("cancelUninstallBtn").disabled = false;

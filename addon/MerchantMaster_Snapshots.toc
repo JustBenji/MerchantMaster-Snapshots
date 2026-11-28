@@ -4,7 +4,6 @@
 ## Author: JustBenji
 ## Version: 1.0.0
 ## Dependencies: MerchantMaster
-## Group: MerchantMaster
 ## LoadOnDemand: 1
 
 MerchantMaster_Snapshots.lua

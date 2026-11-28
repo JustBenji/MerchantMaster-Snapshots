@@ -29,7 +29,11 @@ from .config import (
     validate_github_tag,
 )
 from .db import SnapshotDB
-from .lua_exporter import export_snapshot_lua
+from .lua_exporter import (
+    ensure_companion_addon_files,
+    export_snapshot_lua,
+    is_snapshot_lua_populated,
+)
 
 MANIFEST_SCHEMA_VERSION = 2
 MANIFEST_FILENAME = "manifest.json"
@@ -232,6 +236,81 @@ def _sanitize_token(text: str, token: Optional[str]) -> str:
     return text.replace(token, "[REDACTED]")
 
 
+_SYSTEM_LINE_RE = re.compile(
+    rb'^select\(2,\s*\.\.\.\)\.LoadSnapshots\("SYSTEM",\s*"_global",\s*\[\[return\s+\{[^\r\n]*\}\s*\]\]\)(?=\r?\n|$)',
+    re.MULTILINE,
+)
+
+
+def _rewrite_lua_system_line(
+    raw_lua: bytes,
+    *,
+    out_dir: str = "",
+    source_mode: str = "github",
+    interval_min: int = 15,
+    total_runs: int = 1,
+) -> bytes:
+    """Rewrite the SYSTEM metadata line so paths/counts match the target environment."""
+    m = _SYSTEM_LINE_RE.search(raw_lua)
+    if not m:
+        return raw_lua
+    old_line = m.group(0)
+
+    def _extract_int(key: bytes, default: int) -> int:
+        km = re.search(key + rb"=(\d+)", old_line)
+        return int(km.group(1)) if km else default
+
+    exported_at = _extract_int(rb"\bexportedAt", int(time.time()))
+    retention_days = _extract_int(rb"\bretentionDays", RETENTION_DAYS)
+    cap_bytes = _extract_int(rb"\bexportCapBytes", MAX_EXPORT_BYTES)
+    trunc_m = re.search(rb"\btruncated=(true|false)", old_line)
+    truncated_str = trunc_m.group(1).decode("ascii") if trunc_m else "false"
+    esc_out = str(out_dir or "").replace("\\", "\\\\").replace('"', '\\"')
+    src_str = str(source_mode or "github").replace("\\", "\\\\").replace('"', '\\"')
+
+    def _format_line(export_bytes: int) -> bytes:
+        line_str = (
+            'select(2, ...).LoadSnapshots("SYSTEM", "_global", [[return {'
+            f"v=1,exportedAt={exported_at},exportBytes={export_bytes},"
+            f"exportCapBytes={cap_bytes},truncated={truncated_str},"
+            f'retentionDays={retention_days},dbPath="",outDir="{esc_out}",'
+            "dbBytes=0,walBytes=0,shmBytes=0,pageSize=0,pageCount=0,"
+            'freelist=0,journalMode="none",localDataDirBytes=0,logBytes=0,'
+            "logPolls=0,log304=0,logExports=0,logErrors=0,"
+            'taskInstalled=false,taskEnabled=false,taskStatus="desktop_app",'
+            'taskRepeat="",taskNextRun="",region="eu",credsSet=false,'
+            f'houseMap="",sourceMode="{src_str}",'
+            f"intervalMin={int(interval_min)},totalRuns={int(total_runs)},"
+            'blizzRuns=0,errRuns=0,lastError="",lastErrorAt=0,tables={}}]])'
+        )
+        return line_str.encode("ascii")
+
+    guess_len = len(raw_lua)
+    for _ in range(3):
+        candidate = _format_line(guess_len)
+        new_total = len(raw_lua) - len(old_line) + len(candidate)
+        if new_total == guess_len:
+            break
+        guess_len = new_total
+    new_line = _format_line(guess_len)
+    return raw_lua[: m.start()] + new_line + raw_lua[m.end() :]
+
+
+def _load_sync_state(state_path: Path) -> Dict[str, Any]:
+    if not state_path.is_file():
+        return {}
+    try:
+        parsed = json.loads(state_path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_sync_state(state_path: Path, state: Dict[str, Any]) -> None:
+    payload = (json.dumps(state, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _atomic_write_bytes(state_path, payload)
+
+
 def build_release_bundle(
     db: SnapshotDB,
     stage_dir: Path | str,
@@ -334,7 +413,13 @@ def build_release_bundle(
     if lua_path is not None:
         lp = Path(lua_path)
         if lp.is_file():
-            raw_lua = lp.read_bytes()
+            raw_lua = _rewrite_lua_system_line(
+                lp.read_bytes(),
+                out_dir="",
+                source_mode="github",
+                interval_min=15,
+                total_runs=1,
+            )
             lua_gz = _gzip_deterministic(raw_lua)
             lua_sha, lua_size = _write_if_changed(stage / LATEST_LUA_FILENAME, lua_gz)
             active_files.add(LATEST_LUA_FILENAME)
@@ -827,6 +912,163 @@ def pull_from_github(
         "export_bytes_human": format_bytes_decimal(export_bytes),
         "export_skipped": export_skipped,
         "export_path": export_path,
+    }
+
+
+def pull_prebuilt_lua_from_github(
+    out_dir: Path | str,
+    state_path: Path | str,
+    repo: str = DEFAULT_GITHUB_REPO,
+    tag: str = DEFAULT_GITHUB_TAG,
+    local_dir: Optional[Path | str] = None,
+    force: bool = False,
+    interval_minutes: int = 15,
+    fetcher: Optional[Callable[[str], bytes]] = None,
+) -> Dict[str, Any]:
+    """Pull pre-built SnapshotData.lua.gz straight from GitHub with zero local SQLite DB."""
+    clean_repo = validate_github_repo(repo)
+    clean_tag = validate_github_tag(tag)
+    out_path = Path(out_dir)
+    st_path = Path(state_path)
+    lua_file = out_path / "SnapshotData.lua"
+    local_root = Path(local_dir).resolve() if local_dir is not None else None
+    manifest_url = f"https://github.com/{clean_repo}/releases/download/{clean_tag}/{MANIFEST_FILENAME}"
+
+    state = _load_sync_state(st_path)
+    populated = is_snapshot_lua_populated(lua_file) and _companion_addon_present(out_path)
+    existing_bytes = int(lua_file.stat().st_size) if lua_file.is_file() else 0
+    zero_human = format_bytes_decimal(0)
+
+    def _fetch_asset(filename: str) -> bytes:
+        fname = validate_asset_filename(filename)
+        if local_root is not None:
+            candidate = (local_root / fname).resolve()
+            if candidate.parent != local_root:
+                raise ValueError(f"Path traversal blocked for asset {filename!r}")
+            if not candidate.is_file():
+                raise FileNotFoundError(f"Local release asset not found: {candidate}")
+            return candidate.read_bytes()
+        url = f"https://github.com/{clean_repo}/releases/download/{clean_tag}/{fname}"
+        if fetcher is not None:
+            return fetcher(url)
+        return _http_get_bytes(url)
+
+    cond_lm: Optional[str] = None
+    cond_etag: Optional[str] = None
+    if local_root is None and fetcher is None and not force and populated:
+        cached_etag = state.get("manifest_etag")
+        cached_lm = state.get("manifest_last_modified")
+        if cached_etag or cached_lm:
+            manifest_raw, cond_lm, cond_etag, not_modified = _http_get_conditional(
+                manifest_url,
+                etag=str(cached_etag) if cached_etag else None,
+                last_modified=str(cached_lm) if cached_lm else None,
+            )
+            if not_modified:
+                return {
+                    "ok": True,
+                    "not_modified": True,
+                    "repo": clean_repo,
+                    "tag": clean_tag,
+                    "bytes_downloaded": 0,
+                    "bytes_human": zero_human,
+                    "export_bytes": existing_bytes,
+                    "export_bytes_human": format_bytes_decimal(existing_bytes),
+                    "export_skipped": True,
+                    "export_path": str(lua_file),
+                    "realm_count": int(state.get("realm_count") or 0),
+                    "lua_sha256": str(state.get("lua_sha256") or ""),
+                }
+        else:
+            manifest_raw, cond_lm, cond_etag, _ = _http_get_conditional(manifest_url)
+    elif local_root is None and fetcher is None:
+        manifest_raw, cond_lm, cond_etag, _ = _http_get_conditional(manifest_url)
+    else:
+        manifest_raw = _fetch_asset(MANIFEST_FILENAME)
+
+    assert manifest_raw is not None
+    try:
+        manifest = json.loads(manifest_raw.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Invalid manifest.json: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest.json must be a JSON object")
+
+    latest_lua = manifest.get("latest_lua")
+    if not isinstance(latest_lua, dict) or not latest_lua.get("filename"):
+        raise RuntimeError("GitHub manifest.json is missing latest_lua bundle")
+
+    lua_filename = validate_asset_filename(str(latest_lua.get("filename")))
+    expected_sha = validate_sha256(str(latest_lua.get("sha256") or ""))
+
+    if not force and populated and str(state.get("lua_sha256") or "") == expected_sha:
+        if cond_etag or cond_lm:
+            state["manifest_etag"] = cond_etag
+            state["manifest_last_modified"] = cond_lm
+            state["checked_at"] = int(time.time())
+            _save_sync_state(st_path, state)
+        return {
+            "ok": True,
+            "not_modified": True,
+            "repo": clean_repo,
+            "tag": clean_tag,
+            "bytes_downloaded": 0,
+            "bytes_human": zero_human,
+            "export_bytes": existing_bytes,
+            "export_bytes_human": format_bytes_decimal(existing_bytes),
+            "export_skipped": True,
+            "export_path": str(lua_file),
+            "realm_count": int(state.get("realm_count") or 0),
+            "lua_sha256": expected_sha,
+        }
+
+    gz_bytes = _fetch_asset(lua_filename)
+    actual_sha = _sha256_bytes(gz_bytes)
+    if actual_sha != expected_sha:
+        raise ValueError(
+            f"SHA-256 mismatch for {lua_filename}: expected {expected_sha}, got {actual_sha}"
+        )
+
+    raw_lua = gzip.decompress(gz_bytes)
+    ensure_companion_addon_files(out_path)
+    total_runs = int(state.get("total_runs") or 0) + 1
+    final_lua = _rewrite_lua_system_line(
+        raw_lua,
+        out_dir=str(out_path),
+        source_mode="github",
+        interval_min=int(interval_minutes),
+        total_runs=total_runs,
+    )
+    _atomic_write_bytes(lua_file, final_lua)
+
+    realm_count = len(re.findall(rb'LoadSnapshots\("META",\s*"[^"]+"', final_lua))
+    new_state = {
+        "repo": clean_repo,
+        "tag": clean_tag,
+        "manifest_etag": cond_etag,
+        "manifest_last_modified": cond_lm,
+        "lua_sha256": expected_sha,
+        "gz_bytes": len(gz_bytes),
+        "raw_bytes": len(final_lua),
+        "realm_count": realm_count,
+        "total_runs": total_runs,
+        "synced_at": int(time.time()),
+    }
+    _save_sync_state(st_path, new_state)
+
+    return {
+        "ok": True,
+        "not_modified": False,
+        "repo": clean_repo,
+        "tag": clean_tag,
+        "bytes_downloaded": len(gz_bytes),
+        "bytes_human": format_bytes_decimal(len(gz_bytes)),
+        "export_bytes": len(final_lua),
+        "export_bytes_human": format_bytes_decimal(len(final_lua)),
+        "export_skipped": False,
+        "export_path": str(lua_file),
+        "realm_count": realm_count,
+        "lua_sha256": expected_sha,
     }
 
 
