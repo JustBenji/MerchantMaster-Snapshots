@@ -10,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, Optional
@@ -32,7 +33,7 @@ from .github_sync import pull_from_github
 from .lua_exporter import ensure_companion_addon_files
 
 APP_NAME = "MerchantMasterSync"
-APP_VERSION = "2.1.2"
+APP_VERSION = "2.1.3"
 DEFAULT_INTERVAL_MINUTES = 15
 _AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -175,6 +176,141 @@ def set_autostart_enabled(
         "X-GNOME-Autostart-enabled=true\n"
         "Terminal=false\n",
         encoding="utf-8",
+    )
+    return True
+
+
+def resolve_self_recycle_target(
+    executable: Optional[Path | str] = None,
+    frozen: Optional[bool] = None,
+    platform: Optional[str] = None,
+) -> Optional[Path]:
+    """Return the standalone app binary/bundle path to trash, or None when unsafe/unfrozen."""
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
+    if not is_frozen:
+        return None
+    plat = platform or sys.platform
+    exe = Path(executable if executable is not None else sys.executable).resolve()
+    target = exe
+    if plat == "darwin":
+        for parent in exe.parents:
+            if parent.name.lower().endswith(".app"):
+                target = parent
+                break
+    if not target.name.lower().startswith("merchantmastersync"):
+        return None
+    return target
+
+
+def schedule_self_recycle(
+    target: Path | str,
+    pid: Optional[int] = None,
+    platform: Optional[str] = None,
+) -> bool:
+    """Spawn a detached helper that waits for this process to exit, then trashes its binary."""
+    plat = platform or sys.platform
+    target_path = Path(target).resolve()
+    if not target_path.exists():
+        return False
+    wait_pid = int(pid if pid is not None else os.getpid())
+    env = os.environ.copy()
+    env["MM_UNINSTALL_TARGET"] = str(target_path)
+    env["MM_UNINSTALL_PID"] = str(wait_pid)
+
+    if plat == "win32":
+        fd, raw_script = tempfile.mkstemp(prefix="mm_uninstall_", suffix=".ps1")
+        os.close(fd)
+        script_path = Path(raw_script)
+        env["MM_UNINSTALL_SCRIPT"] = str(script_path)
+        script_path.write_text(
+            "$target = $env:MM_UNINSTALL_TARGET\n"
+            "$waitPid = [int]$env:MM_UNINSTALL_PID\n"
+            "$selfScript = $env:MM_UNINSTALL_SCRIPT\n"
+            "for ($i = 0; $i -lt 60; $i++) {\n"
+            "  if (-not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) { break }\n"
+            "  Start-Sleep -Milliseconds 250\n"
+            "}\n"
+            "Start-Sleep -Milliseconds 450\n"
+            "Add-Type -AssemblyName Microsoft.VisualBasic\n"
+            "for ($attempt = 0; $attempt -lt 6; $attempt++) {\n"
+            "  try {\n"
+            "    if (Test-Path -LiteralPath $target -PathType Leaf) {\n"
+            "      [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(\n"
+            "        $target,\n"
+            "        [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,\n"
+            "        [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin\n"
+            "      )\n"
+            "    } elseif (Test-Path -LiteralPath $target -PathType Container) {\n"
+            "      [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory(\n"
+            "        $target,\n"
+            "        [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,\n"
+            "        [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin\n"
+            "      )\n"
+            "    }\n"
+            "    if (-not (Test-Path -LiteralPath $target)) { break }\n"
+            "  } catch {\n"
+            "    Start-Sleep -Milliseconds 500\n"
+            "  }\n"
+            "}\n"
+            "if ($selfScript -and (Test-Path -LiteralPath $selfScript)) {\n"
+            "  Remove-Item -LiteralPath $selfScript -Force -ErrorAction SilentlyContinue\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)) | int(
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        )
+        subprocess.Popen(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script_path),
+            ],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            close_fds=True,
+        )
+        return True
+
+    if plat == "darwin":
+        cmd = (
+            'while kill -0 "$MM_UNINSTALL_PID" 2>/dev/null; do sleep 0.25; done; '
+            'sleep 0.3; '
+            'trash_dir="$HOME/.Trash"; mkdir -p "$trash_dir"; '
+            'base=$(basename "$MM_UNINSTALL_TARGET"); dest="$trash_dir/$base"; '
+            'if [ -e "$dest" ]; then dest="$trash_dir/$base-$(date +%s)"; fi; '
+            'mv -f "$MM_UNINSTALL_TARGET" "$dest"'
+        )
+    else:
+        cmd = (
+            'while kill -0 "$MM_UNINSTALL_PID" 2>/dev/null; do sleep 0.25; done; '
+            'sleep 0.3; '
+            'if command -v gio >/dev/null 2>&1; then '
+            '  gio trash "$MM_UNINSTALL_TARGET" 2>/dev/null && exit 0; '
+            'fi; '
+            'trash_files="${XDG_DATA_HOME:-$HOME/.local/share}/Trash/files"; '
+            'mkdir -p "$trash_files"; '
+            'base=$(basename "$MM_UNINSTALL_TARGET"); dest="$trash_files/$base"; '
+            'if [ -e "$dest" ]; then dest="$trash_files/$base-$(date +%s)"; fi; '
+            'mv -f "$MM_UNINSTALL_TARGET" "$dest"'
+        )
+    subprocess.Popen(
+        ["/bin/sh", "-c", cmd],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
     )
     return True
 
@@ -422,6 +558,7 @@ class SyncAppController:
                 "autostart": autostart_on,
                 "has_local_data": has_local_data,
                 "cleanup_sub": cleanup_sub,
+                "trash_label": ("Recycle Bin" if sys.platform == "win32" else "Trash"),
                 "details_text": details_text,
                 "next_check_label": next_label,
                 "version_label": f"v{APP_VERSION}",
@@ -573,13 +710,46 @@ class SyncAppController:
     def stop(self) -> None:
         self._stop_event.set()
 
+    def uninstall(
+        self,
+        remove_database: bool = False,
+        recycle_self_fn: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """Turn off login autostart, optionally delete Sync DB/WoW pack, and trash self."""
+        self.stop()
+        try:
+            self._autostart_setter(False)
+        except Exception:
+            pass
+        if remove_database:
+            self.cleanup_database()
+
+        if recycle_self_fn is not None:
+            scheduled = bool(recycle_self_fn())
+        else:
+            target = resolve_self_recycle_target()
+            scheduled = schedule_self_recycle(target) if target is not None else False
+
+        return {
+            "ok": True,
+            "autostart_disabled": True,
+            "database_removed": bool(remove_database),
+            "self_recycle_scheduled": scheduled,
+        }
+
 
 class _BridgeApi:
     """Exposed to pywebview JS as window.pywebview.api."""
 
-    def __init__(self, controller: SyncAppController, pick_folder_fn: Callable[[], Optional[str]]) -> None:
+    def __init__(
+        self,
+        controller: SyncAppController,
+        pick_folder_fn: Callable[[], Optional[str]],
+        uninstall_fn: Optional[Callable[[bool], Dict[str, Any]]] = None,
+    ) -> None:
         self._ctrl = controller
         self._pick_folder = pick_folder_fn
+        self._uninstall_fn = uninstall_fn
 
     def get_state(self) -> Dict[str, Any]:
         return self._ctrl.get_state()
@@ -595,6 +765,11 @@ class _BridgeApi:
     def cleanup_database(self) -> Dict[str, Any]:
         threading.Thread(target=self._ctrl.cleanup_database, daemon=True).start()
         return self._ctrl.get_state()
+
+    def uninstall_app(self, remove_database: bool = False) -> Dict[str, Any]:
+        if self._uninstall_fn is not None:
+            return self._uninstall_fn(bool(remove_database))
+        return self._ctrl.uninstall(remove_database=bool(remove_database))
 
     def toggle_auto_sync(self) -> Dict[str, Any]:
         return self._ctrl.toggle_auto_sync()
@@ -665,7 +840,32 @@ def _run_desktop_gui(args: argparse.Namespace) -> int:
             return str(chosen[0])
         return None
 
-    api = _BridgeApi(ctrl, _pick_folder)
+    def _quit_app(*_args: Any) -> None:
+        window_holder["quitting"] = True
+        ctrl.stop()
+        try:
+            port_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        tray = window_holder.get("tray")
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+        win = window_holder.get("win")
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def _do_uninstall(remove_database: bool) -> Dict[str, Any]:
+        res = ctrl.uninstall(remove_database=bool(remove_database))
+        threading.Timer(0.25, _quit_app).start()
+        return res
+
+    api = _BridgeApi(ctrl, _pick_folder, uninstall_fn=_do_uninstall)
 
     def _on_state_change(st: Dict[str, Any]) -> None:
         tray = window_holder.get("tray")
@@ -684,26 +884,6 @@ def _run_desktop_gui(args: argparse.Namespace) -> int:
             try:
                 win.show()
                 win.restore()
-            except Exception:
-                pass
-
-    def _quit_app(*_args: Any) -> None:
-        window_holder["quitting"] = True
-        ctrl.stop()
-        try:
-            port_file.unlink(missing_ok=True)
-        except OSError:
-            pass
-        tray = window_holder.get("tray")
-        if tray is not None:
-            try:
-                tray.stop()
-            except Exception:
-                pass
-        win = window_holder.get("win")
-        if win is not None:
-            try:
-                win.destroy()
             except Exception:
                 pass
 

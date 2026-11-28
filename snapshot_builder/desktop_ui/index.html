@@ -359,6 +359,17 @@
     padding: 0 4px;
   }
 
+  .footer-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .footer-sep {
+    font-size: 11px;
+    color: rgba(235, 235, 245, 0.24);
+  }
+
   .details-btn {
     border: 0;
     background: transparent;
@@ -369,6 +380,110 @@
     padding: 4px 2px;
   }
   .details-btn:hover { color: var(--text-sec); }
+
+  .uninstall-link-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 4px 2px;
+  }
+  .uninstall-link-btn:hover { color: #ff8a82; }
+
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+    background: rgba(8, 9, 12, 0.72);
+    backdrop-filter: blur(10px);
+  }
+  .modal-backdrop.open { display: flex; }
+
+  .modal-card {
+    width: 100%;
+    max-width: 376px;
+    padding: 18px 18px 16px;
+    border-radius: var(--r-lg);
+    background: rgba(30, 31, 38, 0.98);
+    border: 1px solid var(--border-strong);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 22px 48px rgba(0, 0, 0, 0.62);
+  }
+
+  .modal-title {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--text);
+  }
+
+  .modal-desc {
+    margin: 6px 0 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-sec);
+  }
+
+  .modal-check-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin-top: 14px;
+    padding: 10px 12px;
+    border-radius: var(--r-md);
+    background: var(--card-inner);
+    border: 1px solid var(--border);
+    cursor: pointer;
+  }
+
+  .modal-check-row input {
+    margin-top: 2px;
+    width: 15px;
+    height: 15px;
+    accent-color: var(--red);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .modal-check-title {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text);
+  }
+
+  .modal-check-sub {
+    margin-top: 2px;
+    font-size: 11px;
+    line-height: 1.35;
+    color: var(--text-sec);
+  }
+
+  .modal-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 16px;
+  }
+
+  .modal-btn-danger {
+    border: 0;
+    border-radius: 999px;
+    background: var(--red);
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 7px 16px;
+    cursor: pointer;
+  }
+  .modal-btn-danger:hover:not(:disabled) { filter: brightness(1.08); }
+  .modal-btn-danger:disabled { opacity: 0.55; cursor: default; }
 
   .footer-right {
     font-size: 11px;
@@ -465,11 +580,33 @@
         <button class="mini-btn" id="rebuildBtn" type="button">Rebuild</button>
       </div>
       <div class="footer-bar">
-        <button class="details-btn" id="detailsBtn" type="button">Details ▸</button>
+        <div class="footer-left">
+          <button class="details-btn" id="detailsBtn" type="button">Details ▸</button>
+          <span class="footer-sep" aria-hidden="true">·</span>
+          <button class="uninstall-link-btn" id="uninstallBtn" type="button">Uninstall</button>
+        </div>
         <span class="footer-right" id="nextCheckLabel">Next check in 15m</span>
       </div>
     </footer>
   </main>
+
+  <div class="modal-backdrop" id="uninstallModal" role="dialog" aria-modal="true" aria-labelledby="uninstallTitle">
+    <div class="modal-card">
+      <h2 class="modal-title" id="uninstallTitle">Uninstall MerchantMasterSync?</h2>
+      <p class="modal-desc" id="uninstallDesc">Turns off Start on Login, closes the app, and moves MerchantMasterSync to the Recycle Bin.</p>
+      <label class="modal-check-row" for="removeDbCheck">
+        <input id="removeDbCheck" type="checkbox" checked />
+        <div>
+          <div class="modal-check-title">Also remove the database?</div>
+          <div class="modal-check-sub" id="uninstallDbSub">Sync DB: 0 KB · WoW pack: 0 KB. Your main MerchantMaster add-on stays safe.</div>
+        </div>
+      </label>
+      <div class="modal-actions">
+        <button class="mini-btn" id="cancelUninstallBtn" type="button">Cancel</button>
+        <button class="modal-btn-danger" id="confirmUninstallBtn" type="button">Uninstall</button>
+      </div>
+    </div>
+  </div>
 
 <script>
 (function() {
@@ -501,9 +638,10 @@
         autostart: true,
         has_local_data: true,
         cleanup_sub: "Sync DB: 248.45 MB · WoW pack: 8.39 MB",
+        trash_label: "Recycle Bin",
         details_text: "Synced data: 8.39 MB · 12 EU Realms · Last pull: 0 KB (nothing new)",
         next_check_label: "Next check in 14m",
-        version_label: "v2.1.2",
+        version_label: "v2.1.3",
       },
       cleaned: {
         status: "setup",
@@ -518,9 +656,29 @@
         autostart: true,
         has_local_data: false,
         cleanup_sub: "Empty · Ready for a fresh sync",
+        trash_label: "Recycle Bin",
         details_text: "Synced file: 0 KB · Last pull: 0 KB",
         next_check_label: "Paused until you click Sync Now",
-        version_label: "v2.1.2",
+        version_label: "v2.1.3",
+      },
+      uninstall: {
+        status: "in_sync",
+        title: "In Sync",
+        subtitle: "Checked 1m ago · 12 EU Realms · Latest auction hour ready",
+        hint: "Open WoW or type /reload to load your latest prices.",
+        primary_label: "Sync Now",
+        primary_action: "sync",
+        busy: false,
+        wow_display: "...\\_forever_\\Interface\\AddOns",
+        auto_sync: true,
+        autostart: true,
+        has_local_data: true,
+        cleanup_sub: "Sync DB: 248.45 MB · WoW pack: 8.39 MB",
+        trash_label: "Recycle Bin",
+        details_text: "Synced data: 8.39 MB · 12 EU Realms · Last pull: 0 KB (nothing new)",
+        next_check_label: "Next check in 14m",
+        version_label: "v2.1.3",
+        open_uninstall: true,
       },
       setup: {
         status: "setup",
@@ -535,9 +693,10 @@
         autostart: false,
         has_local_data: false,
         cleanup_sub: "Empty · Ready for a fresh sync",
+        trash_label: "Recycle Bin",
         details_text: "No data synced yet",
         next_check_label: "Waiting for WoW folder",
-        version_label: "v2.1.2",
+        version_label: "v2.1.3",
       },
       syncing: {
         status: "syncing",
@@ -552,9 +711,10 @@
         autostart: true,
         has_local_data: true,
         cleanup_sub: "Sync DB: 248.45 MB · WoW pack: 8.39 MB",
+        trash_label: "Recycle Bin",
         details_text: "Synced data: 8.39 MB · Checking...",
         next_check_label: "Checking now",
-        version_label: "v2.1.2",
+        version_label: "v2.1.3",
       }
     };
     return samples[mode] || null;
@@ -638,18 +798,57 @@
     renderCleanupButton(currentState);
     callApi("cleanup_database");
   });
+  function openUninstallModal() {
+    if (!currentState || currentState.busy) return;
+    const trash = currentState.trash_label || "Recycle Bin";
+    $("uninstallDesc").textContent =
+      `Turns off Start on Login, closes the app, and moves MerchantMasterSync to your ${trash}.`;
+    const hasData = !!currentState.has_local_data;
+    $("removeDbCheck").checked = hasData;
+    $("uninstallDbSub").textContent = hasData
+      ? `${currentState.cleanup_sub}. Your main MerchantMaster add-on stays safe.`
+      : "No local Sync database found right now. Your main MerchantMaster add-on stays safe.";
+    $("confirmUninstallBtn").disabled = false;
+    $("confirmUninstallBtn").textContent = "Uninstall";
+    $("cancelUninstallBtn").disabled = false;
+    $("uninstallModal").classList.add("open");
+  }
+
+  function closeUninstallModal() {
+    $("uninstallModal").classList.remove("open");
+  }
+
   $("detailsBtn").addEventListener("click", () => {
     const panel = $("detailsPanel");
     const open = !panel.classList.contains("open");
     panel.classList.toggle("open", open);
     $("detailsBtn").textContent = open ? "Details ▾" : "Details ▸";
   });
+  $("uninstallBtn").addEventListener("click", () => {
+    disarmCleanup();
+    if (currentState) renderCleanupButton(currentState);
+    openUninstallModal();
+  });
+  $("cancelUninstallBtn").addEventListener("click", closeUninstallModal);
+  $("uninstallModal").addEventListener("click", (ev) => {
+    if (ev.target === $("uninstallModal")) closeUninstallModal();
+  });
+  $("confirmUninstallBtn").addEventListener("click", () => {
+    const removeDb = !!$("removeDbCheck").checked;
+    $("confirmUninstallBtn").disabled = true;
+    $("cancelUninstallBtn").disabled = true;
+    $("confirmUninstallBtn").textContent = "Uninstalling...";
+    callApi("uninstall_app", removeDb);
+  });
 
   const params = new URLSearchParams(window.location.search);
   const preview = params.get("preview");
   if (preview) {
     const sample = applyPreviewMode(preview);
-    if (sample) renderState(sample);
+    if (sample) {
+      renderState(sample);
+      if (sample.open_uninstall) openUninstallModal();
+    }
     return;
   }
 

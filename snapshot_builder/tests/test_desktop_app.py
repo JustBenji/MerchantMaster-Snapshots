@@ -12,6 +12,7 @@ from snapshot_builder.desktop_app import (
     _desktop_ui_path,
     get_autostart_enabled,
     normalize_selected_addons_dir,
+    resolve_self_recycle_target,
     set_autostart_enabled,
     shorten_wow_path,
 )
@@ -201,3 +202,82 @@ class TestDesktopSyncApp(unittest.TestCase):
             self.assertEqual(st_resync["status"], "in_sync")
             self.assertEqual(st_resync["title"], "In Sync")
             self.assertTrue((sync_dir / "SnapshotData.lua").is_file())
+
+    def test_resolve_self_recycle_target_guards_and_macos_bundle(self) -> None:
+        self.assertIsNone(
+            resolve_self_recycle_target("C:/Downloads/MerchantMasterSync.exe", frozen=False, platform="win32")
+        )
+        self.assertIsNone(
+            resolve_self_recycle_target("C:/Python/python.exe", frozen=True, platform="win32")
+        )
+        win_exe = resolve_self_recycle_target("C:/Downloads/MerchantMasterSync.exe", frozen=True, platform="win32")
+        self.assertIsNotNone(win_exe)
+        self.assertEqual(win_exe.name, "MerchantMasterSync.exe")
+
+        mac_app = resolve_self_recycle_target(
+            "/Applications/MerchantMasterSync.app/Contents/MacOS/MerchantMasterSync",
+            frozen=True,
+            platform="darwin",
+        )
+        self.assertIsNotNone(mac_app)
+        self.assertEqual(mac_app.name, "MerchantMasterSync.app")
+
+    def test_uninstall_disables_autostart_and_respects_remove_database_choice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "snapshots.sqlite3"
+            cfg_path = tmp_path / "runner_config.json"
+            cfg_path.write_text('{"sync_mode":"github"}', encoding="utf-8")
+
+            wow_root = tmp_path / "World of Warcraft"
+            addons = wow_root / "_forever_" / "Interface" / "AddOns"
+            mm_addon = addons / "MerchantMaster"
+            mm_addon.mkdir(parents=True)
+            (mm_addon / "MerchantMaster.toc").write_text("## Title: MerchantMaster\n", encoding="utf-8")
+
+            sync_dir = addons / "MerchantMaster_Snapshots"
+            sync_dir.mkdir(parents=True)
+            (sync_dir / "SnapshotData.lua").write_bytes(b"-- data\n" * 120)
+
+            from snapshot_builder.db import SnapshotDB
+
+            with SnapshotDB(db_path):
+                pass
+
+            autostart_state = {"on": True}
+            recycle_calls: list[str] = []
+
+            ctrl = SyncAppController(
+                db_path=db_path,
+                out_dir=sync_dir,
+                runner_config_path=cfg_path,
+                autostart_checker=lambda: autostart_state["on"],
+                autostart_setter=lambda v: autostart_state.__setitem__("on", v) or v,
+                sync_fn=lambda **_kw: {"ok": True},
+            )
+
+            # Option A: remove_database=False keeps Sync DB + WoW pack intact
+            res_keep = ctrl.uninstall(
+                remove_database=False,
+                recycle_self_fn=lambda: recycle_calls.append("recycled") or True,
+            )
+            self.assertTrue(res_keep["ok"])
+            self.assertFalse(autostart_state["on"])
+            self.assertFalse(res_keep["database_removed"])
+            self.assertTrue(res_keep["self_recycle_scheduled"])
+            self.assertEqual(recycle_calls, ["recycled"])
+            self.assertTrue(db_path.is_file())
+            self.assertTrue(sync_dir.is_dir())
+
+            # Option B: remove_database=True deletes Sync DB + WoW pack, keeps MerchantMaster & config
+            autostart_state["on"] = True
+            res_wipe = ctrl.uninstall(
+                remove_database=True,
+                recycle_self_fn=lambda: recycle_calls.append("recycled2") or True,
+            )
+            self.assertFalse(autostart_state["on"])
+            self.assertTrue(res_wipe["database_removed"])
+            self.assertFalse(db_path.exists())
+            self.assertFalse(sync_dir.exists())
+            self.assertTrue(cfg_path.is_file())
+            self.assertTrue((mm_addon / "MerchantMaster.toc").is_file())
