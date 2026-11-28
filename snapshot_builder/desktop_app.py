@@ -32,7 +32,7 @@ from .github_sync import pull_from_github
 from .lua_exporter import ensure_companion_addon_files
 
 APP_NAME = "MerchantMasterSync"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 DEFAULT_INTERVAL_MINUTES = 15
 _AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -370,8 +370,8 @@ class SyncAppController:
                 primary_action = "sync"
             elif self._cleaned_waiting:
                 status = "setup"
-                title = "Database Cleaned"
-                subtitle = "Local Sync database and WoW snapshot folder cleared. Click Sync Now to pull everything fresh."
+                title = "Database Deleted"
+                subtitle = "Local Sync database and WoW snapshot folder deleted. Click Sync Now to pull everything fresh."
                 hint = "Zero API keys needed."
                 primary_label = "Sync Now"
                 primary_action = "sync"

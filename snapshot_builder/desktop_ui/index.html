@@ -452,10 +452,10 @@
       </div>
       <div class="row">
         <div class="row-left">
-          <div class="row-label">Clean Up Database</div>
+          <div class="row-label">Delete Database</div>
           <div class="row-sub" id="cleanupSub">Empty · Ready for a fresh sync</div>
         </div>
-        <button class="mini-btn danger-btn" id="cleanupBtn" type="button">Clean Up</button>
+        <button class="mini-btn danger-btn" id="cleanupBtn" type="button">Delete</button>
       </div>
     </section>
 
@@ -503,12 +503,12 @@
         cleanup_sub: "Sync DB: 248.45 MB · WoW pack: 8.39 MB",
         details_text: "Synced data: 8.39 MB · 12 EU Realms · Last pull: 0 KB (nothing new)",
         next_check_label: "Next check in 14m",
-        version_label: "v2.1.1",
+        version_label: "v2.1.2",
       },
       cleaned: {
         status: "setup",
-        title: "Database Cleaned",
-        subtitle: "Local Sync database and WoW snapshot folder cleared. Click Sync Now to pull everything fresh.",
+        title: "Database Deleted",
+        subtitle: "Local Sync database and WoW snapshot folder deleted. Click Sync Now to pull everything fresh.",
         hint: "Zero API keys needed.",
         primary_label: "Sync Now",
         primary_action: "sync",
@@ -520,7 +520,7 @@
         cleanup_sub: "Empty · Ready for a fresh sync",
         details_text: "Synced file: 0 KB · Last pull: 0 KB",
         next_check_label: "Paused until you click Sync Now",
-        version_label: "v2.1.1",
+        version_label: "v2.1.2",
       },
       setup: {
         status: "setup",
@@ -537,7 +537,7 @@
         cleanup_sub: "Empty · Ready for a fresh sync",
         details_text: "No data synced yet",
         next_check_label: "Waiting for WoW folder",
-        version_label: "v2.1.1",
+        version_label: "v2.1.2",
       },
       syncing: {
         status: "syncing",
@@ -554,7 +554,7 @@
         cleanup_sub: "Sync DB: 248.45 MB · WoW pack: 8.39 MB",
         details_text: "Synced data: 8.39 MB · Checking...",
         next_check_label: "Checking now",
-        version_label: "v2.1.1",
+        version_label: "v2.1.2",
       }
     };
     return samples[mode] || null;
@@ -566,9 +566,9 @@
     if (!canClean) disarmCleanup();
     btn.disabled = !canClean;
     btn.classList.toggle("armed", cleanupArmed && canClean);
-    btn.textContent = cleanupArmed && canClean ? "Confirm Clean" : (st && st.has_local_data ? "Clean Up" : "Empty");
+    btn.textContent = cleanupArmed && canClean ? "Confirm Delete" : (st && st.has_local_data ? "Delete" : "Empty");
     $("cleanupSub").textContent = cleanupArmed && canClean
-      ? "Click again to clear Sync DB & WoW snapshot folder"
+      ? "Click again to delete Sync DB & WoW snapshot folder"
       : (st && st.cleanup_sub ? st.cleanup_sub : "Empty · Ready for a fresh sync");
   }
 

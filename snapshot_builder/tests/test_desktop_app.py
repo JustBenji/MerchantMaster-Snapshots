@@ -189,7 +189,7 @@ class TestDesktopSyncApp(unittest.TestCase):
             self.assertTrue(cfg_path.is_file())
             self.assertTrue((mm_addon / "MerchantMaster.toc").is_file())
             self.assertFalse(st_clean["has_local_data"])
-            self.assertEqual(st_clean["title"], "Database Cleaned")
+            self.assertEqual(st_clean["title"], "Database Deleted")
             self.assertEqual(st_clean["status"], "setup")
             self.assertTrue(ctrl._cleaned_waiting)
 
