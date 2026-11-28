@@ -296,6 +296,42 @@ def _rewrite_lua_system_line(
     return raw_lua[: m.start()] + new_line + raw_lua[m.end() :]
 
 
+_PUBLIC_LUA_SYSTEM_OVERRIDES: Dict[str, Any] = {
+    "skip_task_status": True,
+    "dbPath": "",
+    "outDir": "",
+    "dbBytes": 0,
+    "walBytes": 0,
+    "shmBytes": 0,
+    "pageSize": 0,
+    "pageCount": 0,
+    "freelist": 0,
+    "journalMode": "none",
+    "localDataDirBytes": 0,
+    "logBytes": 0,
+    "logPolls": 0,
+    "log304": 0,
+    "logExports": 0,
+    "logErrors": 0,
+    "taskInstalled": False,
+    "taskEnabled": False,
+    "taskStatus": "desktop_app",
+    "taskRepeat": "",
+    "taskNextRun": "",
+    "region": "eu",
+    "credsSet": False,
+    "houseMap": "",
+    "sourceMode": "github",
+    "intervalMin": 15,
+    "totalRuns": 1,
+    "blizzRuns": 0,
+    "errRuns": 0,
+    "lastError": "",
+    "lastErrorAt": 0,
+    "tables": [],
+}
+
+
 def _load_sync_state(state_path: Path) -> Dict[str, Any]:
     if not state_path.is_file():
         return {}
@@ -317,6 +353,9 @@ def build_release_bundle(
     now_ts: Optional[int] = None,
     retention_days: int = RETENTION_DAYS,
     lua_path: Optional[Path | str] = None,
+    export_lua: bool = False,
+    catalog_path: Optional[Path | str] = None,
+    max_export_bytes: int = MAX_EXPORT_BYTES,
 ) -> Dict[str, Any]:
     """Build deterministic rolling daily/hourly .csv.gz + meta + manifest.json bundle."""
     stage = Path(stage_dir)
@@ -410,26 +449,44 @@ def build_release_bundle(
 
     # Optional pre-built SnapshotData.lua.gz
     latest_lua_entry: Optional[Dict[str, Any]] = None
+    raw_lua_bytes: Optional[bytes] = None
     if lua_path is not None:
         lp = Path(lua_path)
         if lp.is_file():
-            raw_lua = _rewrite_lua_system_line(
-                lp.read_bytes(),
-                out_dir="",
-                source_mode="github",
-                interval_min=15,
-                total_runs=1,
+            raw_lua_bytes = lp.read_bytes()
+    elif export_lua and db.get_economies():
+        lua_ref_ts = db.get_latest_snapshot_ts() or ref_ts
+        with tempfile.TemporaryDirectory(prefix="mm_lua_stage_") as lua_tmp:
+            export_snapshot_lua(
+                db=db,
+                out_dir=lua_tmp,
+                catalog_path=catalog_path,
+                retention_days=ret_days,
+                max_export_bytes=int(max_export_bytes),
+                now_ts=lua_ref_ts,
+                system_overrides=_PUBLIC_LUA_SYSTEM_OVERRIDES,
+                strict_catalog=False,
             )
-            lua_gz = _gzip_deterministic(raw_lua)
-            lua_sha, lua_size = _write_if_changed(stage / LATEST_LUA_FILENAME, lua_gz)
-            active_files.add(LATEST_LUA_FILENAME)
-            total_asset_bytes += lua_size
-            latest_lua_entry = {
-                "filename": LATEST_LUA_FILENAME,
-                "sha256": lua_sha,
-                "bytes": lua_size,
-                "raw_bytes": len(raw_lua),
-            }
+            raw_lua_bytes = (Path(lua_tmp) / "SnapshotData.lua").read_bytes()
+
+    if raw_lua_bytes is not None:
+        raw_lua = _rewrite_lua_system_line(
+            raw_lua_bytes,
+            out_dir="",
+            source_mode="github",
+            interval_min=15,
+            total_runs=1,
+        )
+        lua_gz = _gzip_deterministic(raw_lua)
+        lua_sha, lua_size = _write_if_changed(stage / LATEST_LUA_FILENAME, lua_gz)
+        active_files.add(LATEST_LUA_FILENAME)
+        total_asset_bytes += lua_size
+        latest_lua_entry = {
+            "filename": LATEST_LUA_FILENAME,
+            "sha256": lua_sha,
+            "bytes": lua_size,
+            "raw_bytes": len(raw_lua),
+        }
 
     # Delete stale day/hour packages (outside window or compacted prior-day hourly files)
     deleted_files: List[str] = []
@@ -1278,6 +1335,10 @@ def publish_to_github(
     token: Optional[str] = None,
     stage_dir: Optional[Path | str] = None,
     lua_path: Optional[Path | str] = None,
+    export_lua: bool = False,
+    catalog_path: Optional[Path | str] = None,
+    max_export_bytes: int = MAX_EXPORT_BYTES,
+    force: bool = False,
     dry_run: bool = False,
     retention_days: int = RETENTION_DAYS,
     now_ts: Optional[int] = None,
@@ -1310,6 +1371,9 @@ def publish_to_github(
             now_ts=now_ts,
             retention_days=ret_days,
             lua_path=lua_path,
+            export_lua=export_lua,
+            catalog_path=catalog_path,
+            max_export_bytes=max_export_bytes,
         )
         manifest = bundle["manifest"]
         local_shas = _manifest_sha_map(manifest)
@@ -1390,12 +1454,21 @@ def publish_to_github(
         core_local = {k: v for k, v in local_shas.items() if k != LATEST_LUA_FILENAME}
         core_remote = {k: v for k, v in remote_shas.items() if k != LATEST_LUA_FILENAME}
         lua_presence_same = (LATEST_LUA_FILENAME in local_shas) == (LATEST_LUA_FILENAME in remote_assets)
+        lua_same = (
+            (
+                lua_presence_same
+                and local_shas.get(LATEST_LUA_FILENAME) == remote_shas.get(LATEST_LUA_FILENAME)
+            )
+            if export_lua
+            else lua_presence_same
+        )
         if (
-            not obsolete_remote
+            not force
+            and not obsolete_remote
             and manifest_remote is not None
             and remote_shas
             and core_local == core_remote
-            and lua_presence_same
+            and lua_same
         ):
             return {
                 "ok": True,

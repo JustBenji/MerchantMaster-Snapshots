@@ -471,8 +471,9 @@ def run_publish_github(args: argparse.Namespace) -> int:
     extra_secrets = (token_val,) if token_val else ()
     stage_dir = getattr(args, "stage_dir", None)
     db_path = resolve_default_db_path(getattr(args, "db", None))
-    out_dir = resolve_default_out_dir(getattr(args, "out_dir", None))
     retention_days = int(runner_cfg.get("retention_days") or RETENTION_DAYS)
+    max_export_bytes = int(runner_cfg.get("max_export_bytes") or MAX_EXPORT_BYTES)
+    force = bool(getattr(args, "force", False))
 
     if not db_path.is_file():
         print(f"ERROR: DB not found at {db_path}", file=sys.stderr)
@@ -485,9 +486,6 @@ def run_publish_github(args: argparse.Namespace) -> int:
         )
         return 2
 
-    lua_candidate = out_dir / "SnapshotData.lua"
-    lua_path: Optional[Path] = lua_candidate if lua_candidate.is_file() else None
-
     log_path = Path(args.log_file) if getattr(args, "log_file", None) else default_log_path()
     logger, log_handler = _open_sync_logger(log_path)
 
@@ -499,6 +497,10 @@ def run_publish_github(args: argparse.Namespace) -> int:
 
     _log_info(f"github publish start repo={repo} tag={tag} dry_run={dry_run}")
     try:
+        try:
+            catalog_path: Optional[Path] = _effective_catalog_path()
+        except RuntimeError:
+            catalog_path = None
         with SnapshotDB(db_path) as db:
             res = publish_to_github(
                 db=db,
@@ -506,7 +508,11 @@ def run_publish_github(args: argparse.Namespace) -> int:
                 tag=tag,
                 token=token_val if not dry_run else None,
                 stage_dir=stage_dir,
-                lua_path=lua_path,
+                lua_path=None,
+                export_lua=True,
+                catalog_path=catalog_path,
+                max_export_bytes=max_export_bytes,
+                force=force,
                 dry_run=dry_run,
                 retention_days=retention_days,
             )
@@ -849,14 +855,17 @@ def run_sync(args: argparse.Namespace) -> int:
                         or runner_cfg.get("github_tag")
                         or DEFAULT_GITHUB_TAG
                     ).strip()
-                    lua_candidate = cfg.out_dir / "SnapshotData.lua"
                     try:
                         pub_res = publish_to_github(
                             db=db,
                             repo=pub_repo,
                             tag=pub_tag,
                             token=pub_token,
-                            lua_path=lua_candidate if lua_candidate.is_file() else None,
+                            lua_path=None,
+                            export_lua=True,
+                            catalog_path=cfg.catalog_path,
+                            max_export_bytes=cfg.max_export_bytes,
+                            force=bool(args.force),
                             dry_run=False,
                             retention_days=cfg.retention_days,
                         )
@@ -1515,6 +1524,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="Build bundle locally and print planned upload summary without calling GitHub API",
+    )
+    p_pub_gh.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass unchanged shortcut and verify/upload any differing assets",
     )
     p_pub_gh.add_argument("--log-file", default=None, help="Override rotating sync.log path")
     p_pub_gh.set_defaults(func=run_publish_github)

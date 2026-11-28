@@ -242,11 +242,15 @@ def load_catalog_ids(
     strict: bool = False,
 ) -> Set[int]:
     """Extract catalog item IDs from MerchantMaster Data_Recipes.lua."""
-    path = (
-        Path(catalog_path)
-        if catalog_path is not None
-        else resolve_default_catalog_path()
-    )
+    if catalog_path is not None:
+        path = Path(catalog_path)
+    else:
+        try:
+            path = resolve_default_catalog_path()
+        except RuntimeError:
+            if strict:
+                raise
+            return set()
     if not path.is_file():
         logging.warning("Catalog file not found: %s", path)
         if strict:

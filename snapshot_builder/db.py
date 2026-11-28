@@ -1897,6 +1897,13 @@ class SnapshotDB:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_latest_snapshot_ts(self) -> int:
+        """Return the newest snapshot timestamp across all economies in item_latest (0 if empty)."""
+        row = self.conn.execute(
+            "SELECT COALESCE(MAX(ts), 0) AS max_ts FROM item_latest"
+        ).fetchone()
+        return int(row["max_ts"]) if row and row["max_ts"] else 0
+
     def get_item_latest(
         self, economy_key: str, item_id: int
     ) -> Optional[Dict[str, Any]]:

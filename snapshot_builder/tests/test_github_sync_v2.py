@@ -1342,6 +1342,172 @@ class TestSetupGuiV2(unittest.TestCase):
                 self.assertFalse(r3["not_modified"])
                 self.assertTrue(is_snapshot_lua_populated(snap_file))
 
+    def test_publish_export_lua_deterministic_repairs_stale_remote_and_cli_ignores_out_dir(
+        self,
+    ) -> None:
+        import gzip
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "pub.sqlite3"
+            stage_dir = tmp_path / "stage"
+            wow_out = tmp_path / "WoW" / "AddOns" / "MerchantMaster_Snapshots"
+            wow_out.mkdir(parents=True)
+            (wow_out / "SnapshotData.lua").write_text("-- STALE_ADDONS_FILE\n", encoding="ascii")
+            cat_file = tmp_path / "Data_Recipes.lua"
+            cat_file.write_text('\tI(13468, "Black Lotus", 0)\n', encoding="utf-8")
+
+            t0 = _utc_ts(2026, 11, 28, 1, 0)
+            t1 = _utc_ts(2026, 11, 28, 2, 0)
+            t2 = _utc_ts(2026, 11, 28, 8, 20)
+
+            with SnapshotDB(db_path) as db:
+                db.ingest_snapshot(
+                    "Normal-Horde",
+                    "blizzard",
+                    t1,
+                    [{"item_id": 13468, "min_buyout": 80000, "market_value": 85000, "qty": 5, "num_auctions": 2}],
+                    tz=timezone.utc,
+                    include_depth=True,
+                )
+                fake_client = _FakeReleaseApiClient()
+
+                # 1. Direct DB Lua export produces clean SnapshotData.lua.gz with zero stray .lua/.toc files in stage_dir
+                p1 = publish_to_github(
+                    db=db,
+                    repo=DEFAULT_GITHUB_REPO,
+                    tag=DEFAULT_GITHUB_TAG,
+                    stage_dir=stage_dir,
+                    lua_path=None,
+                    export_lua=True,
+                    catalog_path=cat_file,
+                    now_ts=t1 + 300,
+                    api_client=fake_client,
+                )
+                self.assertIn(LATEST_LUA_FILENAME, p1["uploaded"])
+                self.assertIn(MANIFEST_FILENAME, p1["uploaded"])
+                self.assertFalse((stage_dir / "SnapshotData.lua").exists())
+                self.assertFalse((stage_dir / "MerchantMaster_Snapshots.toc").exists())
+
+                lua_gz_1 = gzip.decompress((stage_dir / LATEST_LUA_FILENAME).read_bytes()).decode("ascii")
+                self.assertIn('dbPath=""', lua_gz_1)
+                self.assertIn('outDir=""', lua_gz_1)
+                self.assertIn('sourceMode="github"', lua_gz_1)
+                self.assertIn(f"updatedAt={t1}", lua_gz_1)
+
+                # 2. Repeat publish on unchanged DB at later now_ts uploads 0 B (preserves ETag)
+                p2 = publish_to_github(
+                    db=db,
+                    repo=DEFAULT_GITHUB_REPO,
+                    tag=DEFAULT_GITHUB_TAG,
+                    stage_dir=stage_dir,
+                    lua_path=None,
+                    export_lua=True,
+                    catalog_path=cat_file,
+                    now_ts=t1 + 1200,
+                    api_client=fake_client,
+                )
+                self.assertEqual(p2["uploaded"], [])
+                self.assertEqual(p2["bytes_uploaded"], 0)
+
+                # 3. Stale remote SnapshotData.lua.gz with matching CSV/meta assets auto-repairs
+                stale_gz = gzip.compress(b"-- STALE_REMOTE_LUA\n", compresslevel=6, mtime=0)
+                stale_sha = "0" * 64
+                remote_manifest = json.loads(fake_client.asset_bytes[MANIFEST_FILENAME].decode("utf-8"))
+                remote_manifest["latest_lua"] = {
+                    "filename": LATEST_LUA_FILENAME,
+                    "sha256": stale_sha,
+                    "bytes": len(stale_gz),
+                    "raw_bytes": 19,
+                }
+                fake_client.asset_bytes[LATEST_LUA_FILENAME] = stale_gz
+                fake_client.assets[LATEST_LUA_FILENAME]["size"] = len(stale_gz)
+                manifest_bytes = json.dumps(remote_manifest).encode("utf-8")
+                fake_client.asset_bytes[MANIFEST_FILENAME] = manifest_bytes
+                fake_client.assets[MANIFEST_FILENAME]["size"] = len(manifest_bytes)
+
+                p3 = publish_to_github(
+                    db=db,
+                    repo=DEFAULT_GITHUB_REPO,
+                    tag=DEFAULT_GITHUB_TAG,
+                    stage_dir=stage_dir,
+                    lua_path=None,
+                    export_lua=True,
+                    catalog_path=cat_file,
+                    now_ts=t1 + 1800,
+                    api_client=fake_client,
+                )
+                self.assertEqual(p3["uploaded"], [LATEST_LUA_FILENAME, MANIFEST_FILENAME])
+                self.assertIn("mm-meta-latest.json.gz", p3["skipped_unchanged"])
+
+                # 4. Ingesting newer snapshot uploads fresh updatedAt and never reads AddOns/SnapshotData.lua
+                db.ingest_snapshot(
+                    "Normal-Horde",
+                    "blizzard",
+                    t2,
+                    [{"item_id": 13468, "min_buyout": 91000, "market_value": 92000, "qty": 9, "num_auctions": 3}],
+                    tz=timezone.utc,
+                    include_depth=True,
+                )
+                p4 = publish_to_github(
+                    db=db,
+                    repo=DEFAULT_GITHUB_REPO,
+                    tag=DEFAULT_GITHUB_TAG,
+                    stage_dir=stage_dir,
+                    lua_path=None,
+                    export_lua=True,
+                    catalog_path=cat_file,
+                    now_ts=t2 + 300,
+                    api_client=fake_client,
+                )
+                self.assertIn(LATEST_LUA_FILENAME, p4["uploaded"])
+                lua_gz_2 = gzip.decompress((stage_dir / LATEST_LUA_FILENAME).read_bytes()).decode("ascii")
+                self.assertIn(f"updatedAt={t2}", lua_gz_2)
+                self.assertNotIn("STALE_ADDONS_FILE", lua_gz_2)
+
+            # 5. CLI publish-github passes export_lua=True and lua_path=None even when --out-dir has stale Lua
+            pub_calls: list[dict[str, object]] = []
+
+            def fake_cli_publish(**kwargs: object) -> dict[str, object]:
+                pub_calls.append(kwargs)
+                return {
+                    "ok": True,
+                    "repo": DEFAULT_GITHUB_REPO,
+                    "tag": DEFAULT_GITHUB_TAG,
+                    "uploaded": [LATEST_LUA_FILENAME, MANIFEST_FILENAME],
+                    "skipped_unchanged": [],
+                    "deleted_remote": [],
+                    "bytes_uploaded": 1024,
+                    "total_bundle_bytes": 2048,
+                }
+
+            log_file = tmp_path / "pub.log"
+            with (
+                mock.patch.dict(os.environ, {"MERCHANTMASTER_DATA_DIR": str(tmp_path)}, clear=True),
+                mock.patch("sys.stdout", io.StringIO()),
+                mock.patch("snapshot_builder.__main__.DEFAULT_CATALOG_PATH", cat_file),
+                mock.patch("snapshot_builder.__main__.publish_to_github", side_effect=fake_cli_publish),
+            ):
+                rc = cli_main(
+                    [
+                        "publish-github",
+                        "--db",
+                        str(db_path),
+                        "--out-dir",
+                        str(wow_out),
+                        "--stage-dir",
+                        str(stage_dir),
+                        "--dry-run",
+                        "--log-file",
+                        str(log_file),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(pub_calls), 1)
+            self.assertIsNone(pub_calls[0]["lua_path"])
+            self.assertTrue(pub_calls[0]["export_lua"])
+            self.assertEqual(t0 + 3600, t1)
+
 
 if __name__ == "__main__":
     unittest.main()
