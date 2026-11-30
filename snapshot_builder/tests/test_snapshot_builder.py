@@ -1283,13 +1283,13 @@ f1("MerchantMaster_Snapshots", ns)
 local f2 = assert(loadfile(arg[2]))
 f2("MerchantMaster_Snapshots", ns)
 
-assert(#calls == 5, "expected 5 LoadSnapshots calls, got " .. tostring(#calls))
+assert(#calls == 7, "expected 7 LoadSnapshots calls, got " .. tostring(#calls))
 assert(calls[1].tag == "SYSTEM" and calls[1].econ == "_global")
 assert(calls[2].tag == "META" and calls[2].econ == "Normal-Horde")
 local metaFn = assert(loadstring(calls[2].data))
 setfenv(metaFn, {})
 local meta = metaFn()
-assert(meta.v == 1 and meta.itemCount == 2 and meta.heatmapCount == 2 and meta.windowDays == 30)
+assert(meta.v == 1 and meta.itemCount == 2 and meta.heatmapCount == 2 and meta.hist24Count == 1 and meta.hist7dCount == 2 and meta.windowDays == 30)
 
 assert(calls[3].tag == "LATEST")
 local latest = {}
@@ -1309,9 +1309,12 @@ assert(latest[13468].minB == 90000 and latest[13468].dt == 0)
 assert(latest[55555].minB == 1073741824 + 77777)
 assert(latest[55555].dt > 0)
 
-assert(calls[4].tag == "HEAT24")
+assert(calls[4].tag == "HIST24")
+assert(calls[5].tag == "HIST7D")
+
+assert(calls[6].tag == "HEAT24")
 local h24 = {}
-for rec in string.gmatch(calls[4].data, "[^;]+") do
+for rec in string.gmatch(calls[6].data, "[^;]+") do
     local id, head, tail = string.match(rec, "^(%d+):([^|]+)|(.*)$")
     assert(id and head and tail, "bad HEAT24 rec: " .. rec)
     local commas = 0
@@ -1321,9 +1324,9 @@ for rec in string.gmatch(calls[4].data, "[^;]+") do
 end
 assert(h24[13468] ~= nil and h24[55555] ~= nil)
 
-assert(calls[5].tag == "HEAT7X24")
+assert(calls[7].tag == "HEAT7X24")
 local h7 = {}
-for rec in string.gmatch(calls[5].data, "[^;]+") do
+for rec in string.gmatch(calls[7].data, "[^;]+") do
     local id, body = string.match(rec, "^(%d+):(.*)$")
     assert(id and body, "bad HEAT7X24 rec: " .. rec)
     local cells = {}
@@ -1477,11 +1480,11 @@ local ns = {}
 assert(loadfile(arg[1]))("MerchantMaster_Snapshots", ns)
 assert(loadfile(arg[2]))("MerchantMaster_Snapshots", ns)
 
-assert(#calls == 7, "expected 7 LoadSnapshots calls, got " .. tostring(#calls))
+assert(#calls == 9, "expected 9 LoadSnapshots calls, got " .. tostring(#calls))
 local metaFn = assert(loadstring(byTag["META"]))
 setfenv(metaFn, {})
 local meta = metaFn()
-assert(meta.depthCount == 2 and meta.velocityCount == 2)
+assert(meta.depthCount == 2 and meta.velocityCount == 2 and meta.hist24Count == 2 and meta.hist7dCount == 2)
 
 local depth = {}
 for rec in string.gmatch(byTag["DEPTH"], "[^;]+") do
@@ -1660,6 +1663,267 @@ print("LUA51_VEL_OBS_OK")
                     f"Lua 5.1 failed: stdout={proc.stdout!r} stderr={proc.stderr!r}",
                 )
                 self.assertIn("LUA51_VEL_OBS_OK", proc.stdout)
+
+    def test_chronological_history_db_export_lua51_and_budget_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "chron.sqlite3"
+            out_dir = tmp_path / "MerchantMaster_Snapshots"
+            cat_file = tmp_path / "Data_Recipes.lua"
+            cat_file.write_text(
+                '\tI(13468, "Black Lotus", 0, nil, nil, nil, true)\n'
+                '\tI(14047, "Runecloth", 0, nil, nil, nil, true)\n',
+                encoding="utf-8",
+            )
+            # Anchor at Sunday 2026-11-22 15:45:00 UTC
+            now_ts = int(datetime(2026, 11, 22, 15, 45, 0, tzinfo=timezone.utc).timestamp())
+            cur_hour = now_ts // 3600
+            start_hour = cur_hour - 23
+            cur_day = now_ts // 86400
+            start_day = cur_day - 6
+
+            with SnapshotDB(db_path) as db:
+                # 8 days ago -> outside 7d window, must NOT appear in hist7d or hist24
+                old_8d = (start_day - 1) * 86400 + 12 * 3600
+                db.ingest_snapshot(
+                    "Normal-Horde",
+                    "blizzard",
+                    old_8d,
+                    [{"item_id": 13468, "min_buyout": 11111, "market_value": 11111, "qty": 5, "num_auctions": 2}],
+                    tz=timezone.utc,
+                )
+                # 4 days ago (start_day + 2): two polls on same day -> later poll (closing) wins;
+                # item 14047 has min_buyout=0, market_value=550 -> falls back to market_value
+                day_m4_early = (start_day + 2) * 86400 + 8 * 3600
+                day_m4_close = (start_day + 2) * 86400 + 21 * 3600
+                db.ingest_snapshot(
+                    "Normal-Horde",
+                    "blizzard",
+                    day_m4_early,
+                    [{"item_id": 13468, "min_buyout": 72000, "market_value": 73000, "qty": 10, "num_auctions": 5}],
+                    tz=timezone.utc,
+                )
+                db.ingest_snapshot(
+                    "Normal-Horde",
+                    "blizzard",
+                    day_m4_close,
+                    [
+                        {"item_id": 13468, "min_buyout": 78000, "market_value": 79000, "qty": 9, "num_auctions": 4},
+                        {"item_id": 14047, "min_buyout": 0, "market_value": 550, "qty": 0, "num_auctions": 0},
+                    ],
+                    tz=timezone.utc,
+                )
+                # Exact start_hour (cur_hour - 23): two polls in same hour, plus zero-price poll after -> latest non-zero wins!
+                h0_early = start_hour * 3600 + 300
+                h0_late = start_hour * 3600 + 1800
+                h0_zero = start_hour * 3600 + 2700
+                db.ingest_snapshot(
+                    "Normal-Horde",
+                    "blizzard",
+                    h0_early,
+                    [{"item_id": 13468, "min_buyout": 81000, "market_value": 82000, "qty": 12, "num_auctions": 4}],
+                    tz=timezone.utc,
+                )
+                db.ingest_snapshot(
+                    "Normal-Horde",
+                    "blizzard",
+                    h0_late,
+                    [{"item_id": 13468, "min_buyout": 83000, "market_value": 84000, "qty": 11, "num_auctions": 4}],
+                    tz=timezone.utc,
+                )
+                db.ingest_snapshot(
+                    "Normal-Horde",
+                    "blizzard",
+                    h0_zero,
+                    [{"item_id": 13468, "min_buyout": 0, "market_value": 0, "qty": 0, "num_auctions": 0}],
+                    tz=timezone.utc,
+                )
+                # cur_hour - 5 (today): price 91000
+                db.ingest_snapshot(
+                    "Normal-Horde",
+                    "blizzard",
+                    (cur_hour - 5) * 3600 + 600,
+                    [{"item_id": 13468, "min_buyout": 91000, "market_value": 92000, "qty": 8, "num_auctions": 3}],
+                    tz=timezone.utc,
+                )
+                # cur_hour (today): latest price 95000 + non-catalog item 55555
+                db.ingest_snapshot(
+                    "Normal-Horde",
+                    "blizzard",
+                    now_ts - 60,
+                    [
+                        {"item_id": 13468, "min_buyout": 95000, "market_value": 96000, "qty": 15, "num_auctions": 6},
+                        {"item_id": 55555, "min_buyout": 4200, "market_value": 4500, "qty": 3, "num_auctions": 2},
+                    ],
+                    tz=timezone.utc,
+                )
+                # Compare-only realm (Normal-Alliance) with many items so we can test cap trimming
+                compare_rows = [
+                    {
+                        "item_id": 80000 + i,
+                        "min_buyout": 5000 + i * 10,
+                        "market_value": 5100 + i * 10,
+                        "qty": 10,
+                        "num_auctions": 3,
+                    }
+                    for i in range(60)
+                ]
+                db.ingest_latest_only("Normal-Alliance", "blizzard", now_ts - 30, compare_rows)
+
+                chron = db.get_chronological_history("Normal-Horde", now_ts=now_ts)
+                self.assertEqual(chron["start_hour"], start_hour)
+                self.assertEqual(chron["cur_hour"], cur_hour)
+                self.assertEqual(chron["start_day"], start_day)
+                self.assertEqual(chron["cur_day"], cur_day)
+
+                # hist24 assertions: 13468 at idx 0=83000, idx 18=91000, idx 23=95000, all other slots None
+                h24_lotus = chron["hist24"][13468]
+                self.assertEqual(len(h24_lotus), 24)
+                self.assertEqual(h24_lotus[0], 83000)
+                self.assertEqual(h24_lotus[18], 91000)
+                self.assertEqual(h24_lotus[23], 95000)
+                self.assertIsNone(h24_lotus[1])
+                self.assertIsNone(h24_lotus[22])
+                # 14047 was only seen 4 days ago -> absent from hist24, present in hist7d!
+                self.assertNotIn(14047, chron["hist24"])
+                self.assertEqual(chron["hist7d"][14047][2], 550)
+                # 13468 hist7d: idx 2 (4 days ago)=78000, idx 5 (yesterday start_hour)=83000, idx 6 (today)=95000
+                h7d_lotus = chron["hist7d"][13468]
+                self.assertEqual(len(h7d_lotus), 7)
+                self.assertIsNone(h7d_lotus[0])
+                self.assertEqual(h7d_lotus[2], 78000)
+                self.assertEqual(h7d_lotus[5], 83000)
+                self.assertEqual(h7d_lotus[6], 95000)
+
+                # Full export + Lua 5.1 wire verification
+                res = export_snapshot_lua(
+                    db=db,
+                    out_dir=out_dir,
+                    catalog_path=cat_file,
+                    retention_days=30,
+                    max_export_bytes=8 * 1024 * 1024,
+                    now_ts=now_ts,
+                )
+                self.assertFalse(res["truncated"])
+                self.assertEqual(res["economies"]["Normal-Horde"]["hist24_count"], 2)
+                self.assertEqual(res["economies"]["Normal-Horde"]["hist7d_count"], 3)
+                # Compare-only realm emits ZERO HIST24/HIST7D
+                self.assertEqual(res["economies"]["Normal-Alliance"]["hist24_count"], 0)
+                self.assertEqual(res["economies"]["Normal-Alliance"]["hist7d_count"], 0)
+
+                snap_lua = out_dir / "SnapshotData.lua"
+                raw_txt = snap_lua.read_text(encoding="ascii")
+                self.assertNotIn('LoadSnapshots("HIST24", "Normal-Alliance"', raw_txt)
+                self.assertNotIn('LoadSnapshots("HIST7D", "Normal-Alliance"', raw_txt)
+
+                self.assertTrue(LUA_EXE.is_file(), f"lua.exe missing at {LUA_EXE}")
+                harness = tmp_path / "verify_hist.lua"
+                harness.write_text(
+                    f"""
+local byTag = {{}}
+_G.MERCHANTMASTER_LOAD_SNAPSHOTS = function(tag, econ, data)
+    byTag[econ .. ":" .. tag] = data
+end
+local function decodeB32(val)
+    if not val or val == "" then return 0 end
+    if #val > 6 then
+        local lo = tonumber(string.sub(val, -6), 32)
+        local hi = tonumber(string.sub(val, 1, -7), 32)
+        return lo + hi * 1073741824
+    end
+    return tonumber(val, 32) or 0
+end
+local ns = {{}}
+assert(loadfile(arg[1]))("MerchantMaster_Snapshots", ns)
+assert(loadfile(arg[2]))("MerchantMaster_Snapshots", ns)
+
+local metaFn = assert(loadstring(byTag["Normal-Horde:META"]))
+setfenv(metaFn, {{}})
+local meta = metaFn()
+assert(meta.hist24Count == 2 and meta.hist7dCount == 3, "meta hist counts mismatch")
+
+local h24 = {{}}
+for rec in string.gmatch(byTag["Normal-Horde:HIST24"], "[^;]+") do
+    local id, rest = string.match(rec, "^(%d+):(.*)$")
+    local toks = {{}}
+    local pos = 1
+    while true do
+        local c = string.find(rest, ",", pos, true)
+        if c then toks[#toks + 1] = string.sub(rest, pos, c - 1); pos = c + 1
+        else toks[#toks + 1] = string.sub(rest, pos); break end
+    end
+    assert(#toks == 25, "HIST24 must have 25 tokens (startHour + 24 slots), got " .. #toks)
+    h24[tonumber(id)] = toks
+end
+assert(decodeB32(h24[13468][1]) == {start_hour})
+assert(decodeB32(h24[13468][2]) == 83000)
+assert(h24[13468][3] == "")
+assert(decodeB32(h24[13468][20]) == 91000)
+assert(decodeB32(h24[13468][25]) == 95000)
+
+local h7d = {{}}
+for rec in string.gmatch(byTag["Normal-Horde:HIST7D"], "[^;]+") do
+    local id, rest = string.match(rec, "^(%d+):(.*)$")
+    local toks = {{}}
+    local pos = 1
+    while true do
+        local c = string.find(rest, ",", pos, true)
+        if c then toks[#toks + 1] = string.sub(rest, pos, c - 1); pos = c + 1
+        else toks[#toks + 1] = string.sub(rest, pos); break end
+    end
+    assert(#toks == 8, "HIST7D must have 8 tokens (startDay + 7 slots), got " .. #toks)
+    h7d[tonumber(id)] = toks
+end
+assert(decodeB32(h7d[13468][1]) == {start_day})
+assert(h7d[13468][2] == "")
+assert(decodeB32(h7d[13468][4]) == 78000)
+assert(decodeB32(h7d[13468][7]) == 83000)
+assert(decodeB32(h7d[13468][8]) == 95000)
+assert(decodeB32(h7d[14047][4]) == 550)
+print("LUA51_HIST_OK")
+""",
+                    encoding="utf-8",
+                )
+                proc = subprocess.run(
+                    [
+                        str(LUA_EXE),
+                        str(harness),
+                        str(out_dir / "MerchantMaster_Snapshots.lua"),
+                        str(snap_lua),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"Lua 5.1 failed: stdout={proc.stdout!r} stderr={proc.stderr!r}",
+                )
+                self.assertIn("LUA51_HIST_OK", proc.stdout)
+
+                # Tight cap: excludes HEAT7X24 AND trims compare-only Normal-Alliance,
+                # while keeping full-history Normal-Horde HIST24 + HIST7D 100% intact!
+                core_bytes = sum(
+                    len((ln + "\n").encode("ascii"))
+                    for ln in raw_txt.splitlines()
+                    if '"HEAT7X24"' not in ln and '"Normal-Alliance"' not in ln
+                )
+                tight_cap = core_bytes + 40
+                res_tight = export_snapshot_lua(
+                    db=db,
+                    out_dir=out_dir,
+                    catalog_path=cat_file,
+                    retention_days=30,
+                    max_export_bytes=tight_cap,
+                    now_ts=now_ts,
+                )
+                self.assertTrue(res_tight["truncated"])
+                self.assertLessEqual(res_tight["bytes"], tight_cap)
+                self.assertEqual(res_tight["economies"]["Normal-Horde"]["hist24_count"], 2)
+                self.assertEqual(res_tight["economies"]["Normal-Horde"]["hist7d_count"], 3)
+                self.assertEqual(res_tight["economies"]["Normal-Horde"]["heatmap_count"], 0)
+                self.assertEqual(res_tight["economies"]["Normal-Alliance"]["item_count"], 0)
 
 
 class TestSchedulerAndCLI(unittest.TestCase):

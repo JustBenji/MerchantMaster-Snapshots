@@ -1942,6 +1942,106 @@ class SnapshotDB:
         ).fetchall()
         return [str(r["economy_key"]) for r in rows]
 
+    def get_chronological_history(
+        self,
+        economy_key: str,
+        now_ts: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Return chronological <=24h hourly and <=7d daily prices from snapshots.
+
+        - hist24: exact last 24 epoch hours [cur_hour - 23 .. cur_hour], picking
+          the latest non-zero price (min_buyout if >0 else market_value) per
+          (item_id, epoch_hour).
+        - hist7d: exact last 7 UTC calendar days [cur_day - 6 .. cur_day],
+          picking the daily closing/latest non-zero price (min_buyout if >0
+          else market_value) per (item_id, epoch_day).
+        """
+        ref_ts = int(now_ts) if now_ts is not None else int(time.time())
+        cur_hour = int(ref_ts // 3600)
+        start_hour = cur_hour - 23
+        cur_day = int(ref_ts // 86400)
+        start_day = cur_day - 6
+
+        cutoff_24h = start_hour * 3600
+        cutoff_7d = start_day * 86400
+
+        cur = self.conn.cursor()
+        cur.row_factory = None
+
+        hist24: Dict[int, List[Optional[int]]] = {}
+        cur.execute(
+            """
+            SELECT
+                item_id,
+                CAST(ts / 3600 AS INTEGER) AS epoch_hour,
+                MAX(ts) AS max_ts,
+                min_buyout,
+                market_value
+            FROM snapshots
+            WHERE economy_key = ?
+              AND source = 'blizzard'
+              AND ts >= ?
+              AND ts <= ?
+              AND (min_buyout > 0 OR market_value > 0)
+            GROUP BY item_id, epoch_hour
+            ORDER BY item_id ASC, epoch_hour ASC
+            """,
+            (economy_key, cutoff_24h, ref_ts),
+        )
+        for item_id, epoch_hour, _max_ts, min_b, mkt_v in cur:
+            idx = int(epoch_hour) - start_hour
+            if 0 <= idx < 24:
+                price = int(min_b) if int(min_b) > 0 else int(mkt_v)
+                if price > 0:
+                    iid = int(item_id)
+                    slots = hist24.get(iid)
+                    if slots is None:
+                        slots = [None] * 24
+                        hist24[iid] = slots
+                    slots[idx] = price
+
+        hist7d: Dict[int, List[Optional[int]]] = {}
+        cur.execute(
+            """
+            SELECT
+                item_id,
+                CAST(ts / 86400 AS INTEGER) AS epoch_day,
+                MAX(ts) AS max_ts,
+                min_buyout,
+                market_value
+            FROM snapshots
+            WHERE economy_key = ?
+              AND source = 'blizzard'
+              AND ts >= ?
+              AND ts <= ?
+              AND (min_buyout > 0 OR market_value > 0)
+            GROUP BY item_id, epoch_day
+            ORDER BY item_id ASC, epoch_day ASC
+            """,
+            (economy_key, cutoff_7d, ref_ts),
+        )
+        for item_id, epoch_day, _max_ts, min_b, mkt_v in cur:
+            idx = int(epoch_day) - start_day
+            if 0 <= idx < 7:
+                price = int(min_b) if int(min_b) > 0 else int(mkt_v)
+                if price > 0:
+                    iid = int(item_id)
+                    slots = hist7d.get(iid)
+                    if slots is None:
+                        slots = [None] * 7
+                        hist7d[iid] = slots
+                    slots[idx] = price
+
+        cur.close()
+        return {
+            "start_hour": start_hour,
+            "cur_hour": cur_hour,
+            "start_day": start_day,
+            "cur_day": cur_day,
+            "hist24": hist24,
+            "hist7d": hist7d,
+        }
+
     def get_economy_source_label(self, economy_key: str) -> str:
         rows = self.conn.execute(
             """

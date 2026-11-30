@@ -28,6 +28,8 @@ from .scheduler import DEFAULT_INTERVAL_MINUTES, task_status
 
 DEPTH_CHUNK_SIZE = 400
 VELOCITY_CHUNK_SIZE = 400
+HIST24_CHUNK_SIZE = 300
+HIST7D_CHUNK_SIZE = 400
 
 COMPANION_TOC_CONTENT = """## Interface: 16001
 ## Title: MerchantMaster Snapshots
@@ -414,6 +416,30 @@ def _format_velocity_entry(vel: Dict[str, Any]) -> str:
     )
 
 
+def _format_hist24_entry(
+    item_id: int, start_hour: int, prices: Sequence[Optional[int]]
+) -> str:
+    b32 = encode_base32
+    tokens = [b32(p) if (p is not None and p > 0) else "" for p in prices[:24]]
+    if len(tokens) < 24:
+        tokens.extend([""] * (24 - len(tokens)))
+    if not any(tokens):
+        return ""
+    return f"{int(item_id)}:{b32(int(start_hour))}," + ",".join(tokens)
+
+
+def _format_hist7d_entry(
+    item_id: int, start_day: int, prices: Sequence[Optional[int]]
+) -> str:
+    b32 = encode_base32
+    tokens = [b32(p) if (p is not None and p > 0) else "" for p in prices[:7]]
+    if len(tokens) < 7:
+        tokens.extend([""] * (7 - len(tokens)))
+    if not any(tokens):
+        return ""
+    return f"{int(item_id)}:{b32(int(start_day))}," + ",".join(tokens)
+
+
 def _pack_chunked_entries(
     tag: str,
     econ: str,
@@ -730,7 +756,8 @@ def export_snapshot_lua(
             "truncated": False,
         }
 
-    # Pre-collect per-economy base sections (LATEST + HEAT24) and candidate DEPTH/VELOCITY/HEAT7X24.
+    # Pre-collect per-economy sections; prioritize full-history economies ahead of compare-only realms.
+    sync_econs_set = set(sync_econs)
     max_sys_line = _wrap_call(
         "SYSTEM",
         "_global",
@@ -748,69 +775,122 @@ def export_snapshot_lua(
         updated_at = max(int(r["ts"]) for r in latest_items)
         source_label = db.get_economy_source_label(econ)
         latest_qty_by_id = {int(r["item_id"]): int(r.get("qty", 0) or 0) for r in latest_items}
+        is_full_history = (econ in sync_econs_set) or (
+            db.get_meta(f"heatmap_mode:{econ}") == "blizzard"
+        )
 
-        latest_entries = [_format_latest_entry(r, updated_at) for r in latest_items]
-        latest_lines = [
-            _wrap_call("LATEST", econ, ";".join(chunk))
-            for chunk in _chunk_list(latest_entries, LATEST_CHUNK_SIZE)
-        ]
+        if is_full_history:
+            latest_entries = [_format_latest_entry(r, updated_at) for r in latest_items]
+            latest_lines = [
+                _wrap_call("LATEST", econ, ";".join(chunk))
+                for chunk in _chunk_list(latest_entries, LATEST_CHUNK_SIZE)
+            ]
 
-        summaries, heat_cells = db.get_heatmap_summaries_and_cells(econ)
-
-        # Priority order: catalog items first (sorted by item_id), then non-catalog by liquidity.
-        avail_ids = sorted(set(summaries.keys()) & set(heat_cells.keys()))
-        cat_ids = [iid for iid in avail_ids if iid in catalog_ids]
-        non_cat_ids = [iid for iid in avail_ids if iid not in catalog_ids]
-        non_cat_ids.sort(
-            key=lambda iid: (
-                -int(summaries[iid]["avg_qty"]),
-                -int(summaries[iid]["total_samples"]),
-                iid,
+            chron = db.get_chronological_history(econ, now_ts=ref_ts)
+            h24_map = chron["hist24"]
+            h24_start = int(chron["start_hour"])
+            h24_cat_ids = sorted(iid for iid in h24_map if iid in catalog_ids)
+            h24_non_cat_ids = [iid for iid in h24_map if iid not in catalog_ids]
+            h24_non_cat_ids.sort(
+                key=lambda iid: (
+                    -latest_qty_by_id.get(iid, 0),
+                    -sum(1 for p in h24_map[iid] if p),
+                    iid,
+                )
             )
-        )
-        ordered_heat_ids = cat_ids + non_cat_ids
+            hist24_entries = [
+                entry
+                for iid in (h24_cat_ids + h24_non_cat_ids)
+                if (entry := _format_hist24_entry(iid, h24_start, h24_map[iid]))
+            ]
 
-        heat24_entries = [_format_heat24_entry(summaries[iid]) for iid in ordered_heat_ids]
-        heat24_lines = [
-            _wrap_call("HEAT24", econ, ";".join(chunk))
-            for chunk in _chunk_list(heat24_entries, HEAT24_CHUNK_SIZE)
-        ]
-
-        # Order-book DEPTH tiers: catalog items prioritized first, then non-catalog by qty.
-        depth_map = db.get_all_item_depths(econ)
-        depth_cat_ids = sorted(iid for iid in depth_map if iid in catalog_ids)
-        depth_non_cat_ids = [iid for iid in depth_map if iid not in catalog_ids]
-        depth_non_cat_ids.sort(
-            key=lambda iid: (
-                -latest_qty_by_id.get(iid, sum(q for _, q in depth_map[iid])),
-                iid,
+            h7d_map = chron["hist7d"]
+            h7d_start = int(chron["start_day"])
+            h7d_cat_ids = sorted(iid for iid in h7d_map if iid in catalog_ids)
+            h7d_non_cat_ids = [iid for iid in h7d_map if iid not in catalog_ids]
+            h7d_non_cat_ids.sort(
+                key=lambda iid: (
+                    -latest_qty_by_id.get(iid, 0),
+                    -sum(1 for p in h7d_map[iid] if p),
+                    iid,
+                )
             )
-        )
-        ordered_depth_ids = depth_cat_ids + depth_non_cat_ids
-        depth_entries = [
-            entry
-            for iid in ordered_depth_ids
-            if (entry := _format_depth_entry(iid, depth_map[iid]))
-        ]
+            hist7d_entries = [
+                entry
+                for iid in (h7d_cat_ids + h7d_non_cat_ids)
+                if (entry := _format_hist7d_entry(iid, h7d_start, h7d_map[iid]))
+            ]
 
-        # Sales VELOCITY: only items with obs_hours > 0, catalog prioritized first.
-        vel_rows = [
-            v for v in db.get_all_item_velocities(econ) if int(v.get("obs_hours", 0)) > 0
-        ]
-        vel_cat = sorted(
-            (v for v in vel_rows if int(v["item_id"]) in catalog_ids),
-            key=lambda v: int(v["item_id"]),
-        )
-        vel_non_cat = sorted(
-            (v for v in vel_rows if int(v["item_id"]) not in catalog_ids),
-            key=lambda v: (
-                -int(v["est_daily_x1000"]),
-                -int(v["raw_7d"]),
-                int(v["item_id"]),
-            ),
-        )
-        velocity_entries = [_format_velocity_entry(v) for v in (vel_cat + vel_non_cat)]
-        velocity_obs_hours = db.get_velocity_obs_hours(econ, now_ts=ref_ts)
+            summaries, heat_cells = db.get_heatmap_summaries_and_cells(econ)
+
+            # Priority order: catalog items first (sorted by item_id), then non-catalog by liquidity.
+            avail_ids = sorted(set(summaries.keys()) & set(heat_cells.keys()))
+            cat_ids = [iid for iid in avail_ids if iid in catalog_ids]
+            non_cat_ids = [iid for iid in avail_ids if iid not in catalog_ids]
+            non_cat_ids.sort(
+                key=lambda iid: (
+                    -int(summaries[iid]["avg_qty"]),
+                    -int(summaries[iid]["total_samples"]),
+                    iid,
+                )
+            )
+            ordered_heat_ids = cat_ids + non_cat_ids
+            heat24_entries = [_format_heat24_entry(summaries[iid]) for iid in ordered_heat_ids]
+
+            # Order-book DEPTH tiers: catalog items prioritized first, then non-catalog by qty.
+            depth_map = db.get_all_item_depths(econ)
+            depth_cat_ids = sorted(iid for iid in depth_map if iid in catalog_ids)
+            depth_non_cat_ids = [iid for iid in depth_map if iid not in catalog_ids]
+            depth_non_cat_ids.sort(
+                key=lambda iid: (
+                    -latest_qty_by_id.get(iid, sum(q for _, q in depth_map[iid])),
+                    iid,
+                )
+            )
+            ordered_depth_ids = depth_cat_ids + depth_non_cat_ids
+            depth_entries = [
+                entry
+                for iid in ordered_depth_ids
+                if (entry := _format_depth_entry(iid, depth_map[iid]))
+            ]
+
+            # Sales VELOCITY: only items with obs_hours > 0, catalog prioritized first.
+            vel_rows = [
+                v for v in db.get_all_item_velocities(econ) if int(v.get("obs_hours", 0)) > 0
+            ]
+            vel_cat = sorted(
+                (v for v in vel_rows if int(v["item_id"]) in catalog_ids),
+                key=lambda v: int(v["item_id"]),
+            )
+            vel_non_cat = sorted(
+                (v for v in vel_rows if int(v["item_id"]) not in catalog_ids),
+                key=lambda v: (
+                    -int(v["est_daily_x1000"]),
+                    -int(v["raw_7d"]),
+                    int(v["item_id"]),
+                ),
+            )
+            velocity_entries = [_format_velocity_entry(v) for v in (vel_cat + vel_non_cat)]
+            velocity_obs_hours = db.get_velocity_obs_hours(econ, now_ts=ref_ts)
+        else:
+            # Compare-only realm: prioritize catalog items if trimmed under byte cap.
+            cmp_cat = [r for r in latest_items if int(r["item_id"]) in catalog_ids]
+            cmp_non_cat = [r for r in latest_items if int(r["item_id"]) not in catalog_ids]
+            cmp_non_cat.sort(
+                key=lambda r: (-int(r.get("qty", 0) or 0), int(r["item_id"]))
+            )
+            latest_entries = [
+                _format_latest_entry(r, updated_at) for r in (cmp_cat + cmp_non_cat)
+            ]
+            latest_lines = []
+            hist24_entries = []
+            hist7d_entries = []
+            ordered_heat_ids = []
+            heat_cells = {}
+            heat24_entries = []
+            depth_entries = []
+            velocity_entries = []
+            velocity_obs_hours = 0
 
         # Estimate META line size conservatively (we finalize exact counts after cap).
         meta_placeholder = _wrap_call(
@@ -820,26 +900,36 @@ def export_snapshot_lua(
                 f'return {{v=1,updatedAt={updated_at},source="{_lua_escape_quoted(source_label)}",'
                 f"windowDays={int(retention_days)},itemCount={len(latest_items)},"
                 f"heatmapCount={len(ordered_heat_ids)},"
+                f"hist24Count={len(hist24_entries)},"
+                f"hist7dCount={len(hist7d_entries)},"
                 f"depthCount={len(depth_entries)},"
                 f"velocityCount={len(velocity_entries)},"
                 f"velocityObsHours={velocity_obs_hours}}}"
             ),
         )
-        base_bytes = (
-            len(meta_placeholder)
-            + sum(len(s) for s in latest_lines)
-            + sum(len(s) for s in heat24_lines)
-        )
-        committed_bytes += base_bytes
+        if is_full_history:
+            committed_bytes += len(meta_placeholder) + sum(len(s) for s in latest_lines)
 
         econ_plans.append(
             {
                 "econ": econ,
+                "is_full_history": is_full_history,
+                "emit_economy": is_full_history,
+                "meta_placeholder": meta_placeholder,
                 "updated_at": updated_at,
                 "source": source_label,
                 "item_count": len(latest_items),
+                "latest_entries": latest_entries,
                 "latest_lines": latest_lines,
-                "heat24_lines": heat24_lines,
+                "hist24_entries": hist24_entries,
+                "hist24_lines": [],
+                "hist24_count": 0,
+                "hist7d_entries": hist7d_entries,
+                "hist7d_lines": [],
+                "hist7d_count": 0,
+                "heat24_entries": heat24_entries,
+                "heat24_lines": [],
+                "heat24_count": 0,
                 "ordered_heat_ids": ordered_heat_ids,
                 "heat_cells": heat_cells,
                 "depth_entries": depth_entries,
@@ -854,11 +944,49 @@ def export_snapshot_lua(
             }
         )
 
-    # Allocate remaining byte budget across economies: DEPTH -> VELOCITY -> HEAT7X24.
+    # Allocate remaining byte budget strictly by priority:
+    # Full-history: LATEST (committed) -> HIST24 -> HIST7D -> HEAT24 -> DEPTH -> VELOCITY
+    # Compare-only: LATEST (trimmed before full-history core sections if approaching cap)
+    # Full-history: HEAT7X24 (trimmed first if approaching cap)
     truncated = False
     remaining_bytes = max(0, int(max_export_bytes) - committed_bytes)
+    full_plans = [p for p in econ_plans if p["is_full_history"]]
+    compare_plans = [p for p in econ_plans if not p["is_full_history"]]
 
-    for plan in econ_plans:
+    for plan in full_plans:
+        econ = plan["econ"]
+        h24_lines, h24_cnt, h24_used, h24_trunc = _pack_chunked_entries(
+            "HIST24", econ, plan["hist24_entries"], HIST24_CHUNK_SIZE, remaining_bytes
+        )
+        remaining_bytes -= h24_used
+        plan["hist24_lines"] = h24_lines
+        plan["hist24_count"] = h24_cnt
+        if h24_trunc:
+            truncated = True
+
+    for plan in full_plans:
+        econ = plan["econ"]
+        h7d_lines, h7d_cnt, h7d_used, h7d_trunc = _pack_chunked_entries(
+            "HIST7D", econ, plan["hist7d_entries"], HIST7D_CHUNK_SIZE, remaining_bytes
+        )
+        remaining_bytes -= h7d_used
+        plan["hist7d_lines"] = h7d_lines
+        plan["hist7d_count"] = h7d_cnt
+        if h7d_trunc:
+            truncated = True
+
+    for plan in full_plans:
+        econ = plan["econ"]
+        ht24_lines, ht24_cnt, ht24_used, ht24_trunc = _pack_chunked_entries(
+            "HEAT24", econ, plan["heat24_entries"], HEAT24_CHUNK_SIZE, remaining_bytes
+        )
+        remaining_bytes -= ht24_used
+        plan["heat24_lines"] = ht24_lines
+        plan["heat24_count"] = ht24_cnt
+        if ht24_trunc:
+            truncated = True
+
+    for plan in full_plans:
         econ = plan["econ"]
         d_lines, d_cnt, d_used, d_trunc = _pack_chunked_entries(
             "DEPTH", econ, plan["depth_entries"], DEPTH_CHUNK_SIZE, remaining_bytes
@@ -869,7 +997,7 @@ def export_snapshot_lua(
         if d_trunc:
             truncated = True
 
-    for plan in econ_plans:
+    for plan in full_plans:
         econ = plan["econ"]
         v_lines, v_cnt, v_used, v_trunc = _pack_chunked_entries(
             "VELOCITY", econ, plan["velocity_entries"], VELOCITY_CHUNK_SIZE, remaining_bytes
@@ -880,7 +1008,35 @@ def export_snapshot_lua(
         if v_trunc:
             truncated = True
 
-    for plan in econ_plans:
+    for plan in compare_plans:
+        econ = plan["econ"]
+        meta_len = len(plan["meta_placeholder"])
+        if remaining_bytes <= meta_len:
+            plan["latest_lines"] = []
+            plan["item_count"] = 0
+            plan["emit_economy"] = False
+            truncated = True
+        else:
+            l_lines, l_cnt, l_used, l_trunc = _pack_chunked_entries(
+                "LATEST",
+                econ,
+                plan["latest_entries"],
+                LATEST_CHUNK_SIZE,
+                remaining_bytes - meta_len,
+            )
+            if l_cnt > 0:
+                remaining_bytes -= meta_len + l_used
+                plan["latest_lines"] = l_lines
+                plan["item_count"] = l_cnt
+                plan["emit_economy"] = True
+            else:
+                plan["latest_lines"] = []
+                plan["item_count"] = 0
+                plan["emit_economy"] = False
+            if l_trunc or l_cnt == 0:
+                truncated = True
+
+    for plan in full_plans:
         econ = plan["econ"]
         heat_cells = plan["heat_cells"]
         h7_entries = [
@@ -897,35 +1053,42 @@ def export_snapshot_lua(
         if h7_trunc:
             truncated = True
 
-    # Assemble final Lua file: SYSTEM first, then META, LATEST, DEPTH, VELOCITY, HEAT24, HEAT7X24 per economy.
+    # Assemble final Lua file: SYSTEM first, then META, LATEST, HIST24, HIST7D, DEPTH, VELOCITY, HEAT24, HEAT7X24 per economy.
     body_parts: List[str] = []
     econ_stats: Dict[str, Dict[str, Any]] = {}
     for plan in econ_plans:
         econ = plan["econ"]
-        meta_payload = (
-            f'return {{v=1,updatedAt={plan["updated_at"]},'
-            f'source="{_lua_escape_quoted(plan["source"])}",'
-            f'windowDays={int(retention_days)},'
-            f'itemCount={plan["item_count"]},'
-            f'heatmapCount={plan["heatmap_count"]},'
-            f'depthCount={plan["depth_count"]},'
-            f'velocityCount={plan["velocity_count"]},'
-            f'velocityObsHours={plan["velocity_obs_hours"]}}}'
-        )
-        body_parts.append(_wrap_call("META", econ, meta_payload))
-        body_parts.extend(plan["latest_lines"])
-        body_parts.extend(plan["depth_lines"])
-        body_parts.extend(plan["velocity_lines"])
-        body_parts.extend(plan["heat24_lines"])
-        body_parts.extend(plan["heat7x24_lines"])
+        if plan["emit_economy"]:
+            meta_payload = (
+                f'return {{v=1,updatedAt={plan["updated_at"]},'
+                f'source="{_lua_escape_quoted(plan["source"])}",'
+                f'windowDays={int(retention_days)},'
+                f'itemCount={plan["item_count"]},'
+                f'heatmapCount={plan["heatmap_count"]},'
+                f'hist24Count={plan["hist24_count"]},'
+                f'hist7dCount={plan["hist7d_count"]},'
+                f'depthCount={plan["depth_count"]},'
+                f'velocityCount={plan["velocity_count"]},'
+                f'velocityObsHours={plan["velocity_obs_hours"]}}}'
+            )
+            body_parts.append(_wrap_call("META", econ, meta_payload))
+            body_parts.extend(plan["latest_lines"])
+            body_parts.extend(plan["hist24_lines"])
+            body_parts.extend(plan["hist7d_lines"])
+            body_parts.extend(plan["depth_lines"])
+            body_parts.extend(plan["velocity_lines"])
+            body_parts.extend(plan["heat24_lines"])
+            body_parts.extend(plan["heat7x24_lines"])
         econ_stats[econ] = {
             "updated_at": plan["updated_at"],
             "source": plan["source"],
             "item_count": plan["item_count"],
+            "hist24_count": plan["hist24_count"],
+            "hist7d_count": plan["hist7d_count"],
             "depth_count": plan["depth_count"],
             "velocity_count": plan["velocity_count"],
             "velocity_obs_hours": plan["velocity_obs_hours"],
-            "heat24_count": len(plan["ordered_heat_ids"]),
+            "heat24_count": plan["heat24_count"],
             "heatmap_count": plan["heatmap_count"],
         }
 
