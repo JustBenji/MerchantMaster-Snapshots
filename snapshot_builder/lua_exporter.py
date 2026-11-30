@@ -249,11 +249,17 @@ def _lua_escape_quoted(text: str) -> str:
 
 
 def _wrap_call(tag: str, econ_key: str, payload: str) -> str:
-    if "]]" in payload:
-        raise ValueError(f"Lua long-string terminator found in {tag} payload")
     e_tag = _lua_escape_quoted(tag)
     e_econ = _lua_escape_quoted(econ_key)
-    return f'select(2, ...).LoadSnapshots("{e_tag}", "{e_econ}", [[{payload}]])\n'
+    eq = 0
+    while True:
+        eqs = "=" * eq
+        close_seq = f"]{eqs}]"
+        if close_seq not in payload and not payload.endswith(close_seq[:-1]):
+            open_seq = f"[{eqs}["
+            break
+        eq += 1
+    return f'select(2, ...).LoadSnapshots("{e_tag}", "{e_econ}", {open_seq}{payload}{close_seq})\n'
 
 
 def _chunk_list(items: Sequence[str], size: int) -> List[List[str]]:
@@ -428,16 +434,31 @@ def _format_hist24_entry(
     return f"{int(item_id)}:{b32(int(start_hour))}," + ",".join(tokens)
 
 
+HIST7D_DAYS = 8
+
+
 def _format_hist7d_entry(
     item_id: int, start_day: int, prices: Sequence[Optional[int]]
 ) -> str:
     b32 = encode_base32
-    tokens = [b32(p) if (p is not None and p > 0) else "" for p in prices[:7]]
-    if len(tokens) < 7:
-        tokens.extend([""] * (7 - len(tokens)))
+    tokens = [b32(p) if (p is not None and p > 0) else "" for p in prices[:HIST7D_DAYS]]
+    if len(tokens) < HIST7D_DAYS:
+        tokens.extend([""] * (HIST7D_DAYS - len(tokens)))
     if not any(tokens):
         return ""
     return f"{int(item_id)}:{b32(int(start_day))}," + ",".join(tokens)
+
+
+def _prioritize_catalog_first(
+    items: Sequence[Any],
+    catalog_ids: Set[int],
+    id_fn: Any,
+    non_cat_key: Any,
+) -> List[Any]:
+    """Order catalog items first (sorted by item_id), then non-catalog by non_cat_key."""
+    cat = sorted((x for x in items if id_fn(x) in catalog_ids), key=id_fn)
+    non_cat = sorted((x for x in items if id_fn(x) not in catalog_ids), key=non_cat_key)
+    return cat + non_cat
 
 
 def _pack_chunked_entries(
@@ -449,31 +470,133 @@ def _pack_chunked_entries(
 ) -> Tuple[List[str], int, int, bool]:
     if not entries:
         return [], 0, 0, False
+    if remaining_bytes <= 0:
+        return [], 0, 0, True
     wrapper_overhead = len(_wrap_call(tag, econ, ""))
     selected: List[str] = []
     append = selected.append
     used = 0
     truncated = False
-    idx_in_chunk = 0
+    cur_chunk: List[str] = []
+    cur_chunk_bytes = 0
     for entry in entries:
         if not entry:
             continue
         if not entry.isascii():
             entry.encode("ascii")
-        extra = len(entry) + (wrapper_overhead if idx_in_chunk == 0 else 1)
+        if "]" in entry:
+            cand_payload = ";".join(cur_chunk + [entry])
+            next_chunk_bytes = len(_wrap_call(tag, econ, cand_payload))
+            extra = next_chunk_bytes - cur_chunk_bytes
+        else:
+            extra = len(entry) + (wrapper_overhead if not cur_chunk else 1)
+            next_chunk_bytes = cur_chunk_bytes + extra
         if used + extra > remaining_bytes:
             truncated = True
             break
         append(entry)
+        cur_chunk.append(entry)
         used += extra
-        idx_in_chunk += 1
-        if idx_in_chunk == chunk_size:
-            idx_in_chunk = 0
+        cur_chunk_bytes = next_chunk_bytes
+        if len(cur_chunk) == chunk_size:
+            cur_chunk = []
+            cur_chunk_bytes = 0
     lines = [
         _wrap_call(tag, econ, ";".join(chunk))
         for chunk in _chunk_list(selected, chunk_size)
     ]
-    return lines, len(selected), used, truncated
+    actual_used = sum(len(ln) for ln in lines)
+    return lines, len(selected), actual_used, truncated
+
+
+def _pack_tier_fair(
+    plans: Sequence[Dict[str, Any]],
+    tag: str,
+    entries_key: str,
+    lines_key: str,
+    count_key: str,
+    chunk_size: int,
+    remaining_bytes: int,
+    reserve_meta: bool = False,
+) -> Tuple[int, bool]:
+    """Allocate remaining_bytes across economies via max-min fair water-filling."""
+    active = [
+        p
+        for p in plans
+        if p[entries_key] and (reserve_meta or p["emit_economy"])
+    ]
+    if not active:
+        return remaining_bytes, False
+
+    truncated = False
+    budget = max(0, int(remaining_bytes))
+    pending = list(active)
+
+    # Water-filling: repeatedly satisfy any economy whose full section fits within
+    # its equal share (budget // len(pending)), freeing unused share for larger economies.
+    while pending:
+        share = budget // len(pending)
+        if share <= 0:
+            break
+        progressed = False
+        still_pending: List[Dict[str, Any]] = []
+        for plan in pending:
+            meta_len = len(plan["meta_placeholder"]) if reserve_meta else 0
+            entry_budget = share - meta_len
+            if entry_budget <= 0:
+                still_pending.append(plan)
+                continue
+            lines, cnt, used, trunc = _pack_chunked_entries(
+                tag, plan["econ"], plan[entries_key], chunk_size, entry_budget
+            )
+            if not trunc:
+                plan[lines_key] = lines
+                plan[count_key] = cnt
+                if reserve_meta:
+                    plan["emit_economy"] = cnt > 0
+                if cnt > 0:
+                    budget -= meta_len + used
+                progressed = True
+            else:
+                still_pending.append(plan)
+        pending = still_pending
+        if not progressed:
+            break
+
+    # Remaining economies each need more than their equal share; split remaining budget fairly.
+    if pending:
+        n = len(pending)
+        base_share = budget // n
+        extra = budget % n
+        for idx, plan in enumerate(pending):
+            meta_len = len(plan["meta_placeholder"]) if reserve_meta else 0
+            alloc = base_share + (1 if idx < extra else 0)
+            entry_budget = alloc - meta_len
+            if entry_budget <= 0:
+                plan[lines_key] = []
+                plan[count_key] = 0
+                if reserve_meta:
+                    plan["emit_economy"] = False
+                truncated = True
+                continue
+            lines, cnt, used, trunc = _pack_chunked_entries(
+                tag, plan["econ"], plan[entries_key], chunk_size, entry_budget
+            )
+            if cnt > 0:
+                plan[lines_key] = lines
+                plan[count_key] = cnt
+                if reserve_meta:
+                    plan["emit_economy"] = True
+                budget -= meta_len + used
+            else:
+                plan[lines_key] = []
+                plan[count_key] = 0
+                if reserve_meta:
+                    plan["emit_economy"] = False
+            if trunc or cnt == 0:
+                truncated = True
+
+    return max(0, budget), truncated
 
 
 def _read_sync_log_stats(db_path: Path) -> Dict[str, int]:
@@ -779,110 +902,98 @@ def export_snapshot_lua(
             db.get_meta(f"heatmap_mode:{econ}") == "blizzard"
         )
 
-        if is_full_history:
-            latest_entries = [_format_latest_entry(r, updated_at) for r in latest_items]
-            latest_lines = [
-                _wrap_call("LATEST", econ, ";".join(chunk))
-                for chunk in _chunk_list(latest_entries, LATEST_CHUNK_SIZE)
-            ]
+        ordered_latest = _prioritize_catalog_first(
+            latest_items,
+            catalog_ids,
+            id_fn=lambda r: int(r["item_id"]),
+            non_cat_key=lambda r: (-int(r.get("qty", 0) or 0), int(r["item_id"])),
+        )
+        latest_entries = [_format_latest_entry(r, updated_at) for r in ordered_latest]
 
+        if is_full_history:
             chron = db.get_chronological_history(econ, now_ts=ref_ts)
             h24_map = chron["hist24"]
             h24_start = int(chron["start_hour"])
-            h24_cat_ids = sorted(iid for iid in h24_map if iid in catalog_ids)
-            h24_non_cat_ids = [iid for iid in h24_map if iid not in catalog_ids]
-            h24_non_cat_ids.sort(
-                key=lambda iid: (
+            ordered_h24_ids = _prioritize_catalog_first(
+                list(h24_map.keys()),
+                catalog_ids,
+                id_fn=int,
+                non_cat_key=lambda iid: (
                     -latest_qty_by_id.get(iid, 0),
                     -sum(1 for p in h24_map[iid] if p),
                     iid,
-                )
+                ),
             )
             hist24_entries = [
                 entry
-                for iid in (h24_cat_ids + h24_non_cat_ids)
+                for iid in ordered_h24_ids
                 if (entry := _format_hist24_entry(iid, h24_start, h24_map[iid]))
             ]
 
             h7d_map = chron["hist7d"]
             h7d_start = int(chron["start_day"])
-            h7d_cat_ids = sorted(iid for iid in h7d_map if iid in catalog_ids)
-            h7d_non_cat_ids = [iid for iid in h7d_map if iid not in catalog_ids]
-            h7d_non_cat_ids.sort(
-                key=lambda iid: (
+            ordered_h7d_ids = _prioritize_catalog_first(
+                list(h7d_map.keys()),
+                catalog_ids,
+                id_fn=int,
+                non_cat_key=lambda iid: (
                     -latest_qty_by_id.get(iid, 0),
                     -sum(1 for p in h7d_map[iid] if p),
                     iid,
-                )
+                ),
             )
             hist7d_entries = [
                 entry
-                for iid in (h7d_cat_ids + h7d_non_cat_ids)
+                for iid in ordered_h7d_ids
                 if (entry := _format_hist7d_entry(iid, h7d_start, h7d_map[iid]))
             ]
 
             summaries, heat_cells = db.get_heatmap_summaries_and_cells(econ)
-
-            # Priority order: catalog items first (sorted by item_id), then non-catalog by liquidity.
             avail_ids = sorted(set(summaries.keys()) & set(heat_cells.keys()))
-            cat_ids = [iid for iid in avail_ids if iid in catalog_ids]
-            non_cat_ids = [iid for iid in avail_ids if iid not in catalog_ids]
-            non_cat_ids.sort(
-                key=lambda iid: (
+            ordered_heat_ids = _prioritize_catalog_first(
+                avail_ids,
+                catalog_ids,
+                id_fn=int,
+                non_cat_key=lambda iid: (
                     -int(summaries[iid]["avg_qty"]),
                     -int(summaries[iid]["total_samples"]),
                     iid,
-                )
+                ),
             )
-            ordered_heat_ids = cat_ids + non_cat_ids
             heat24_entries = [_format_heat24_entry(summaries[iid]) for iid in ordered_heat_ids]
 
-            # Order-book DEPTH tiers: catalog items prioritized first, then non-catalog by qty.
             depth_map = db.get_all_item_depths(econ)
-            depth_cat_ids = sorted(iid for iid in depth_map if iid in catalog_ids)
-            depth_non_cat_ids = [iid for iid in depth_map if iid not in catalog_ids]
-            depth_non_cat_ids.sort(
-                key=lambda iid: (
+            ordered_depth_ids = _prioritize_catalog_first(
+                list(depth_map.keys()),
+                catalog_ids,
+                id_fn=int,
+                non_cat_key=lambda iid: (
                     -latest_qty_by_id.get(iid, sum(q for _, q in depth_map[iid])),
                     iid,
-                )
+                ),
             )
-            ordered_depth_ids = depth_cat_ids + depth_non_cat_ids
             depth_entries = [
                 entry
                 for iid in ordered_depth_ids
                 if (entry := _format_depth_entry(iid, depth_map[iid]))
             ]
 
-            # Sales VELOCITY: only items with obs_hours > 0, catalog prioritized first.
             vel_rows = [
                 v for v in db.get_all_item_velocities(econ) if int(v.get("obs_hours", 0)) > 0
             ]
-            vel_cat = sorted(
-                (v for v in vel_rows if int(v["item_id"]) in catalog_ids),
-                key=lambda v: int(v["item_id"]),
-            )
-            vel_non_cat = sorted(
-                (v for v in vel_rows if int(v["item_id"]) not in catalog_ids),
-                key=lambda v: (
+            ordered_vel = _prioritize_catalog_first(
+                vel_rows,
+                catalog_ids,
+                id_fn=lambda v: int(v["item_id"]),
+                non_cat_key=lambda v: (
                     -int(v["est_daily_x1000"]),
                     -int(v["raw_7d"]),
                     int(v["item_id"]),
                 ),
             )
-            velocity_entries = [_format_velocity_entry(v) for v in (vel_cat + vel_non_cat)]
+            velocity_entries = [_format_velocity_entry(v) for v in ordered_vel]
             velocity_obs_hours = db.get_velocity_obs_hours(econ, now_ts=ref_ts)
         else:
-            # Compare-only realm: prioritize catalog items if trimmed under byte cap.
-            cmp_cat = [r for r in latest_items if int(r["item_id"]) in catalog_ids]
-            cmp_non_cat = [r for r in latest_items if int(r["item_id"]) not in catalog_ids]
-            cmp_non_cat.sort(
-                key=lambda r: (-int(r.get("qty", 0) or 0), int(r["item_id"]))
-            )
-            latest_entries = [
-                _format_latest_entry(r, updated_at) for r in (cmp_cat + cmp_non_cat)
-            ]
-            latest_lines = []
             hist24_entries = []
             hist7d_entries = []
             ordered_heat_ids = []
@@ -898,7 +1009,7 @@ def export_snapshot_lua(
             econ,
             (
                 f'return {{v=1,updatedAt={updated_at},source="{_lua_escape_quoted(source_label)}",'
-                f"windowDays={int(retention_days)},itemCount={len(latest_items)},"
+                f"windowDays={int(retention_days)},itemCount={len(latest_entries)},"
                 f"heatmapCount={len(ordered_heat_ids)},"
                 f"hist24Count={len(hist24_entries)},"
                 f"hist7dCount={len(hist7d_entries)},"
@@ -907,20 +1018,18 @@ def export_snapshot_lua(
                 f"velocityObsHours={velocity_obs_hours}}}"
             ),
         )
-        if is_full_history:
-            committed_bytes += len(meta_placeholder) + sum(len(s) for s in latest_lines)
 
         econ_plans.append(
             {
                 "econ": econ,
                 "is_full_history": is_full_history,
-                "emit_economy": is_full_history,
+                "emit_economy": False,
                 "meta_placeholder": meta_placeholder,
                 "updated_at": updated_at,
                 "source": source_label,
-                "item_count": len(latest_items),
+                "item_count": 0,
                 "latest_entries": latest_entries,
-                "latest_lines": latest_lines,
+                "latest_lines": [],
                 "hist24_entries": hist24_entries,
                 "hist24_lines": [],
                 "hist24_count": 0,
@@ -932,6 +1041,7 @@ def export_snapshot_lua(
                 "heat24_count": 0,
                 "ordered_heat_ids": ordered_heat_ids,
                 "heat_cells": heat_cells,
+                "heat7x24_entries": [],
                 "depth_entries": depth_entries,
                 "velocity_entries": velocity_entries,
                 "velocity_obs_hours": velocity_obs_hours,
@@ -944,114 +1054,57 @@ def export_snapshot_lua(
             }
         )
 
-    # Allocate remaining byte budget strictly by priority:
-    # Full-history: LATEST (committed) -> HIST24 -> HIST7D -> HEAT24 -> DEPTH -> VELOCITY
-    # Compare-only: LATEST (trimmed before full-history core sections if approaching cap)
+    # Allocate byte budget strictly by tier priority with max-min fair sharing across economies:
+    # Full-history: META+LATEST -> HIST24 -> HIST7D -> HEAT24 -> DEPTH -> VELOCITY
+    # Compare-only: META+LATEST (trimmed before full-history core sections if approaching cap)
     # Full-history: HEAT7X24 (trimmed first if approaching cap)
-    truncated = False
+    truncated = committed_bytes > int(max_export_bytes) and bool(econ_plans)
     remaining_bytes = max(0, int(max_export_bytes) - committed_bytes)
     full_plans = [p for p in econ_plans if p["is_full_history"]]
     compare_plans = [p for p in econ_plans if not p["is_full_history"]]
 
-    for plan in full_plans:
-        econ = plan["econ"]
-        h24_lines, h24_cnt, h24_used, h24_trunc = _pack_chunked_entries(
-            "HIST24", econ, plan["hist24_entries"], HIST24_CHUNK_SIZE, remaining_bytes
+    tier_specs = (
+        (full_plans, "LATEST", "latest_entries", "latest_lines", "item_count", LATEST_CHUNK_SIZE, True),
+        (full_plans, "HIST24", "hist24_entries", "hist24_lines", "hist24_count", HIST24_CHUNK_SIZE, False),
+        (full_plans, "HIST7D", "hist7d_entries", "hist7d_lines", "hist7d_count", HIST7D_CHUNK_SIZE, False),
+        (full_plans, "HEAT24", "heat24_entries", "heat24_lines", "heat24_count", HEAT24_CHUNK_SIZE, False),
+        (full_plans, "DEPTH", "depth_entries", "depth_lines", "depth_count", DEPTH_CHUNK_SIZE, False),
+        (full_plans, "VELOCITY", "velocity_entries", "velocity_lines", "velocity_count", VELOCITY_CHUNK_SIZE, False),
+        (compare_plans, "LATEST", "latest_entries", "latest_lines", "item_count", LATEST_CHUNK_SIZE, True),
+    )
+    for tier_plans, tag, e_key, l_key, c_key, chunk_sz, res_meta in tier_specs:
+        remaining_bytes, tier_trunc = _pack_tier_fair(
+            tier_plans, tag, e_key, l_key, c_key, chunk_sz, remaining_bytes, reserve_meta=res_meta
         )
-        remaining_bytes -= h24_used
-        plan["hist24_lines"] = h24_lines
-        plan["hist24_count"] = h24_cnt
-        if h24_trunc:
+        if tier_trunc:
             truncated = True
 
-    for plan in full_plans:
-        econ = plan["econ"]
-        h7d_lines, h7d_cnt, h7d_used, h7d_trunc = _pack_chunked_entries(
-            "HIST7D", econ, plan["hist7d_entries"], HIST7D_CHUNK_SIZE, remaining_bytes
+    if remaining_bytes > 0:
+        for plan in full_plans:
+            if plan["emit_economy"] and plan["ordered_heat_ids"]:
+                heat_cells = plan["heat_cells"]
+                plan["heat7x24_entries"] = [
+                    _format_heat7x24_entry(iid, cells)
+                    for iid in plan["ordered_heat_ids"]
+                    if (cells := heat_cells.get(iid))
+                ]
+        remaining_bytes, h7_trunc = _pack_tier_fair(
+            full_plans,
+            "HEAT7X24",
+            "heat7x24_entries",
+            "heat7x24_lines",
+            "heatmap_count",
+            HEAT7X24_CHUNK_SIZE,
+            remaining_bytes,
+            reserve_meta=False,
         )
-        remaining_bytes -= h7d_used
-        plan["hist7d_lines"] = h7d_lines
-        plan["hist7d_count"] = h7d_cnt
-        if h7d_trunc:
-            truncated = True
-
-    for plan in full_plans:
-        econ = plan["econ"]
-        ht24_lines, ht24_cnt, ht24_used, ht24_trunc = _pack_chunked_entries(
-            "HEAT24", econ, plan["heat24_entries"], HEAT24_CHUNK_SIZE, remaining_bytes
-        )
-        remaining_bytes -= ht24_used
-        plan["heat24_lines"] = ht24_lines
-        plan["heat24_count"] = ht24_cnt
-        if ht24_trunc:
-            truncated = True
-
-    for plan in full_plans:
-        econ = plan["econ"]
-        d_lines, d_cnt, d_used, d_trunc = _pack_chunked_entries(
-            "DEPTH", econ, plan["depth_entries"], DEPTH_CHUNK_SIZE, remaining_bytes
-        )
-        remaining_bytes -= d_used
-        plan["depth_lines"] = d_lines
-        plan["depth_count"] = d_cnt
-        if d_trunc:
-            truncated = True
-
-    for plan in full_plans:
-        econ = plan["econ"]
-        v_lines, v_cnt, v_used, v_trunc = _pack_chunked_entries(
-            "VELOCITY", econ, plan["velocity_entries"], VELOCITY_CHUNK_SIZE, remaining_bytes
-        )
-        remaining_bytes -= v_used
-        plan["velocity_lines"] = v_lines
-        plan["velocity_count"] = v_cnt
-        if v_trunc:
-            truncated = True
-
-    for plan in compare_plans:
-        econ = plan["econ"]
-        meta_len = len(plan["meta_placeholder"])
-        if remaining_bytes <= meta_len:
-            plan["latest_lines"] = []
-            plan["item_count"] = 0
-            plan["emit_economy"] = False
-            truncated = True
-        else:
-            l_lines, l_cnt, l_used, l_trunc = _pack_chunked_entries(
-                "LATEST",
-                econ,
-                plan["latest_entries"],
-                LATEST_CHUNK_SIZE,
-                remaining_bytes - meta_len,
-            )
-            if l_cnt > 0:
-                remaining_bytes -= meta_len + l_used
-                plan["latest_lines"] = l_lines
-                plan["item_count"] = l_cnt
-                plan["emit_economy"] = True
-            else:
-                plan["latest_lines"] = []
-                plan["item_count"] = 0
-                plan["emit_economy"] = False
-            if l_trunc or l_cnt == 0:
-                truncated = True
-
-    for plan in full_plans:
-        econ = plan["econ"]
-        heat_cells = plan["heat_cells"]
-        h7_entries = [
-            _format_heat7x24_entry(iid, cells)
-            for iid in plan["ordered_heat_ids"]
-            if (cells := heat_cells.get(iid))
-        ]
-        h7_lines, h7_cnt, h7_used, h7_trunc = _pack_chunked_entries(
-            "HEAT7X24", econ, h7_entries, HEAT7X24_CHUNK_SIZE, remaining_bytes
-        )
-        remaining_bytes -= h7_used
-        plan["heat7x24_lines"] = h7_lines
-        plan["heatmap_count"] = h7_cnt
         if h7_trunc:
             truncated = True
+    else:
+        for plan in full_plans:
+            if any(plan["heat_cells"].get(iid) for iid in plan["ordered_heat_ids"]):
+                truncated = True
+                break
 
     # Assemble final Lua file: SYSTEM first, then META, LATEST, HIST24, HIST7D, DEPTH, VELOCITY, HEAT24, HEAT7X24 per economy.
     body_parts: List[str] = []

@@ -1680,10 +1680,10 @@ print("LUA51_VEL_OBS_OK")
             cur_hour = now_ts // 3600
             start_hour = cur_hour - 23
             cur_day = now_ts // 86400
-            start_day = cur_day - 6
+            start_day = cur_day - 7
 
             with SnapshotDB(db_path) as db:
-                # 8 days ago -> outside 7d window, must NOT appear in hist7d or hist24
+                # 8 days ago -> outside 8-UTC-day [cur_day-7..cur_day] window, must NOT appear in hist7d or hist24
                 old_8d = (start_day - 1) * 86400 + 12 * 3600
                 db.ingest_snapshot(
                     "Normal-Horde",
@@ -1692,10 +1692,19 @@ print("LUA51_VEL_OBS_OK")
                     [{"item_id": 13468, "min_buyout": 11111, "market_value": 11111, "qty": 5, "num_auctions": 2}],
                     tz=timezone.utc,
                 )
-                # 4 days ago (start_day + 2): two polls on same day -> later poll (closing) wins;
+                # Exact 7 days ago (start_day, idx 0): MUST appear in hist7d so dOff=7 daily backfill has coverage!
+                day_m7 = start_day * 86400 + 18 * 3600
+                db.ingest_snapshot(
+                    "Normal-Horde",
+                    "blizzard",
+                    day_m7,
+                    [{"item_id": 13468, "min_buyout": 65000, "market_value": 66000, "qty": 6, "num_auctions": 2}],
+                    tz=timezone.utc,
+                )
+                # 4 days ago (start_day + 3): two polls on same day -> later poll (closing) wins;
                 # item 14047 has min_buyout=0, market_value=550 -> falls back to market_value
-                day_m4_early = (start_day + 2) * 86400 + 8 * 3600
-                day_m4_close = (start_day + 2) * 86400 + 21 * 3600
+                day_m4_early = (start_day + 3) * 86400 + 8 * 3600
+                day_m4_close = (start_day + 3) * 86400 + 21 * 3600
                 db.ingest_snapshot(
                     "Normal-Horde",
                     "blizzard",
@@ -1786,14 +1795,15 @@ print("LUA51_VEL_OBS_OK")
                 self.assertIsNone(h24_lotus[22])
                 # 14047 was only seen 4 days ago -> absent from hist24, present in hist7d!
                 self.assertNotIn(14047, chron["hist24"])
-                self.assertEqual(chron["hist7d"][14047][2], 550)
-                # 13468 hist7d: idx 2 (4 days ago)=78000, idx 5 (yesterday start_hour)=83000, idx 6 (today)=95000
+                self.assertEqual(chron["hist7d"][14047][3], 550)
+                # 13468 hist7d (8 UTC days): idx 0 (7d ago)=65000, idx 1=None, idx 3 (4d ago)=78000, idx 6 (yesterday)=83000, idx 7 (today)=95000
                 h7d_lotus = chron["hist7d"][13468]
-                self.assertEqual(len(h7d_lotus), 7)
-                self.assertIsNone(h7d_lotus[0])
-                self.assertEqual(h7d_lotus[2], 78000)
-                self.assertEqual(h7d_lotus[5], 83000)
-                self.assertEqual(h7d_lotus[6], 95000)
+                self.assertEqual(len(h7d_lotus), 8)
+                self.assertEqual(h7d_lotus[0], 65000)
+                self.assertIsNone(h7d_lotus[1])
+                self.assertEqual(h7d_lotus[3], 78000)
+                self.assertEqual(h7d_lotus[6], 83000)
+                self.assertEqual(h7d_lotus[7], 95000)
 
                 # Full export + Lua 5.1 wire verification
                 res = export_snapshot_lua(
@@ -1871,15 +1881,16 @@ for rec in string.gmatch(byTag["Normal-Horde:HIST7D"], "[^;]+") do
         if c then toks[#toks + 1] = string.sub(rest, pos, c - 1); pos = c + 1
         else toks[#toks + 1] = string.sub(rest, pos); break end
     end
-    assert(#toks == 8, "HIST7D must have 8 tokens (startDay + 7 slots), got " .. #toks)
+    assert(#toks == 9, "HIST7D must have 9 tokens (startDay + 8 slots), got " .. #toks)
     h7d[tonumber(id)] = toks
 end
 assert(decodeB32(h7d[13468][1]) == {start_day})
-assert(h7d[13468][2] == "")
-assert(decodeB32(h7d[13468][4]) == 78000)
-assert(decodeB32(h7d[13468][7]) == 83000)
-assert(decodeB32(h7d[13468][8]) == 95000)
-assert(decodeB32(h7d[14047][4]) == 550)
+assert(decodeB32(h7d[13468][2]) == 65000)
+assert(h7d[13468][3] == "")
+assert(decodeB32(h7d[13468][5]) == 78000)
+assert(decodeB32(h7d[13468][8]) == 83000)
+assert(decodeB32(h7d[13468][9]) == 95000)
+assert(decodeB32(h7d[14047][5]) == 550)
 print("LUA51_HIST_OK")
 """,
                     encoding="utf-8",
@@ -1924,6 +1935,167 @@ print("LUA51_HIST_OK")
                 self.assertEqual(res_tight["economies"]["Normal-Horde"]["hist7d_count"], 3)
                 self.assertEqual(res_tight["economies"]["Normal-Horde"]["heatmap_count"], 0)
                 self.assertEqual(res_tight["economies"]["Normal-Alliance"]["item_count"], 0)
+
+    def test_exporter_fair_multi_economy_cap_meta_counts_and_wrap_brackets(self) -> None:
+        from snapshot_builder.lua_exporter import _wrap_call
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "fair.sqlite3"
+            out_dir = tmp_path / "MerchantMaster_Snapshots"
+            cat_file = tmp_path / "Data_Recipes.lua"
+            cat_file.write_text('\tI(10001, "Catalog Herb", 0)\n', encoding="utf-8")
+            now_ts = int(datetime(2026, 11, 22, 15, 45, 0, tzinfo=timezone.utc).timestamp())
+
+            # 1. _wrap_call safely handles "]]", "]=]", and trailing "]" via dynamic Lua long brackets
+            samples = [
+                'return {note="alpha]]beta"}',
+                'raw_payload_ending_with_bracket]',
+                'return {note="nested]=]and]]here"}',
+            ]
+            lines = [_wrap_call("SYSTEM", "_global", s) for s in samples]
+            self.assertIn("[=[", lines[0])
+            self.assertIn("[=[", lines[1])
+            self.assertIn("[==[", lines[2])
+            self.assertTrue(LUA_EXE.is_file(), f"lua.exe missing at {LUA_EXE}")
+            wrap_lua = tmp_path / "verify_wrap.lua"
+            wrap_lua.write_text(
+                "local got = {}\n"
+                "local ns = { LoadSnapshots = function(tag, econ, data) got[#got + 1] = data end }\n"
+                "local fn = assert(loadstring([===[\n"
+                + "".join(lines)
+                + "]===]))\n"
+                "fn('MerchantMaster_Snapshots', ns)\n"
+                "assert(#got == 3)\n"
+                'assert(got[1] == \'return {note="alpha]]beta"}\')\n'
+                'assert(got[2] == "raw_payload_ending_with_bracket]")\n'
+                'assert(got[3] == \'return {note="nested]=]and]]here"}\')\n'
+                'print("LUA51_WRAP_OK")\n',
+                encoding="utf-8",
+            )
+            proc_w = subprocess.run([str(LUA_EXE), str(wrap_lua)], capture_output=True, text=True, check=False)
+            self.assertEqual(proc_w.returncode, 0, f"wrap lua failed: {proc_w.stdout!r} {proc_w.stderr!r}")
+            self.assertIn("LUA51_WRAP_OK", proc_w.stdout)
+
+            # 2. Multi-economy fairness (two full-history economies under constrained cap) + META exactness + committed_bytes cap
+            with SnapshotDB(db_path) as db:
+                rows_a = [
+                    {"item_id": 10001 + i, "min_buyout": 50000 + i * 100, "market_value": 51000 + i * 100, "qty": 100 - i, "num_auctions": 5}
+                    for i in range(60)
+                ]
+                rows_b = [
+                    {"item_id": 20001 + i, "min_buyout": 60000 + i * 100, "market_value": 61000 + i * 100, "qty": 100 - i, "num_auctions": 5}
+                    for i in range(60)
+                ]
+                for hr_off in (0, 2, 5):
+                    ts = now_ts - hr_off * 3600
+                    db.ingest_snapshot("Normal-Horde", "blizzard", ts, rows_a, tz=timezone.utc)
+                    db.ingest_snapshot("PvP-Horde", "blizzard", ts, rows_b, tz=timezone.utc)
+
+                res_full = export_snapshot_lua(
+                    db=db, out_dir=out_dir, catalog_path=cat_file,
+                    retention_days=30, max_export_bytes=8 * 1024 * 1024, now_ts=now_ts,
+                )
+                self.assertFalse(res_full["truncated"])
+                full_txt = (out_dir / "SnapshotData.lua").read_text(encoding="ascii")
+
+                # Compute cap covering SYSTEM + META + LATEST for both economies + ~half of combined HIST24
+                base_plus_latest = sum(
+                    len((ln + "\n").encode("ascii"))
+                    for ln in full_txt.splitlines()
+                    if any(t in ln for t in ('"SYSTEM"', '"META"', '"LATEST"')) or ln.startswith("--")
+                )
+                hist24_total_bytes = sum(
+                    len((ln + "\n").encode("ascii"))
+                    for ln in full_txt.splitlines()
+                    if '"HIST24"' in ln
+                )
+                fair_cap = base_plus_latest + max(600, hist24_total_bytes // 2)
+                res_fair = export_snapshot_lua(
+                    db=db, out_dir=out_dir, catalog_path=cat_file,
+                    retention_days=30, max_export_bytes=fair_cap, now_ts=now_ts,
+                )
+                self.assertTrue(res_fair["truncated"])
+                self.assertLessEqual(res_fair["bytes"], fair_cap)
+                nh_h24 = res_fair["economies"]["Normal-Horde"]["hist24_count"]
+                pvp_h24 = res_fair["economies"]["PvP-Horde"]["hist24_count"]
+                # Neither full-history economy may be starved to 0 when sharing HIST24 budget!
+                self.assertGreater(nh_h24, 5)
+                self.assertGreater(pvp_h24, 5)
+                self.assertLess(nh_h24, 60)
+                self.assertLess(pvp_h24, 60)
+
+                # Verify in Lua 5.1 that emitted META counts match ACTUAL emitted LATEST/HIST24/HIST7D entries
+                meta_chk = tmp_path / "verify_meta_fair.lua"
+                meta_chk.write_text(
+                    """
+local chunks = {}
+local metas = {}
+_G.MERCHANTMASTER_LOAD_SNAPSHOTS = function(tag, econ, data)
+    if tag == "META" then
+        local fn = assert(loadstring(data))
+        setfenv(fn, {})
+        metas[econ] = fn()
+    elseif tag == "LATEST" or tag == "HIST24" or tag == "HIST7D" then
+        local k = econ .. ":" .. tag
+        chunks[k] = chunks[k] or {}
+        chunks[k][#chunks[k] + 1] = data
+    end
+end
+local function countEntries(list)
+    local n = 0
+    for _, c in ipairs(list or {}) do
+        for _ in string.gmatch(c, "[^;]+") do n = n + 1 end
+    end
+    return n
+end
+local ns = {}
+assert(loadfile(arg[1]))("MerchantMaster_Snapshots", ns)
+assert(loadfile(arg[2]))("MerchantMaster_Snapshots", ns)
+for _, econ in ipairs({ "Normal-Horde", "PvP-Horde" }) do
+    local m = assert(metas[econ], "missing META for " .. econ)
+    assert(m.itemCount == countEntries(chunks[econ .. ":LATEST"]), econ .. " itemCount mismatch")
+    assert(m.hist24Count == countEntries(chunks[econ .. ":HIST24"]), econ .. " hist24Count mismatch")
+    assert(m.hist7dCount == countEntries(chunks[econ .. ":HIST7D"]), econ .. " hist7dCount mismatch")
+end
+print("LUA51_FAIR_META_OK")
+""",
+                    encoding="utf-8",
+                )
+                proc_m = subprocess.run(
+                    [str(LUA_EXE), str(meta_chk), str(out_dir / "MerchantMaster_Snapshots.lua"), str(out_dir / "SnapshotData.lua")],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(proc_m.returncode, 0, f"meta lua failed: {proc_m.stdout!r} {proc_m.stderr!r}")
+                self.assertIn("LUA51_FAIR_META_OK", proc_m.stdout)
+
+                # 3. Enforce max_export_bytes even against full-history LATEST (committed_bytes cap!)
+                sys_only_bytes = sum(
+                    len((ln + "\n").encode("ascii"))
+                    for ln in full_txt.splitlines()
+                    if '"SYSTEM"' in ln or ln.startswith("--")
+                )
+                tiny_latest_cap = sys_only_bytes + 1200
+                res_tiny = export_snapshot_lua(
+                    db=db, out_dir=out_dir, catalog_path=cat_file,
+                    retention_days=30, max_export_bytes=tiny_latest_cap, now_ts=now_ts,
+                )
+                self.assertTrue(res_tiny["truncated"])
+                self.assertLessEqual(res_tiny["bytes"], tiny_latest_cap)
+                nh_items = res_tiny["economies"]["Normal-Horde"]["item_count"]
+                pvp_items = res_tiny["economies"]["PvP-Horde"]["item_count"]
+                self.assertGreater(nh_items, 0)
+                self.assertGreater(pvp_items, 0)
+                self.assertLess(nh_items, 60)
+                self.assertLess(pvp_items, 60)
+
+                # Re-run META exactness check on truncated LATEST too!
+                proc_m2 = subprocess.run(
+                    [str(LUA_EXE), str(meta_chk), str(out_dir / "MerchantMaster_Snapshots.lua"), str(out_dir / "SnapshotData.lua")],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(proc_m2.returncode, 0, f"tiny meta lua failed: {proc_m2.stdout!r} {proc_m2.stderr!r}")
+                self.assertIn("LUA51_FAIR_META_OK", proc_m2.stdout)
 
 
 class TestSchedulerAndCLI(unittest.TestCase):

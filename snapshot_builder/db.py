@@ -1947,20 +1947,22 @@ class SnapshotDB:
         economy_key: str,
         now_ts: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Return chronological <=24h hourly and <=7d daily prices from snapshots.
+        """Return chronological <=24h hourly and 8-day daily prices from snapshots.
 
         - hist24: exact last 24 epoch hours [cur_hour - 23 .. cur_hour], picking
           the latest non-zero price (min_buyout if >0 else market_value) per
           (item_id, epoch_hour).
-        - hist7d: exact last 7 UTC calendar days [cur_day - 6 .. cur_day],
-          picking the daily closing/latest non-zero price (min_buyout if >0
-          else market_value) per (item_id, epoch_day).
+        - hist7d: exact last 8 UTC calendar days [cur_day - 7 .. cur_day] (full
+          7 completed prior UTC days for dOff=1..7 backfill plus today), picking
+          the daily closing/latest non-zero price (min_buyout if >0 else
+          market_value) per (item_id, epoch_day).
         """
         ref_ts = int(now_ts) if now_ts is not None else int(time.time())
         cur_hour = int(ref_ts // 3600)
         start_hour = cur_hour - 23
         cur_day = int(ref_ts // 86400)
-        start_day = cur_day - 6
+        start_day = cur_day - 7
+        hist7d_days = 8
 
         cutoff_24h = start_hour * 3600
         cutoff_7d = start_day * 86400
@@ -2022,13 +2024,13 @@ class SnapshotDB:
         )
         for item_id, epoch_day, _max_ts, min_b, mkt_v in cur:
             idx = int(epoch_day) - start_day
-            if 0 <= idx < 7:
+            if 0 <= idx < hist7d_days:
                 price = int(min_b) if int(min_b) > 0 else int(mkt_v)
                 if price > 0:
                     iid = int(item_id)
                     slots = hist7d.get(iid)
                     if slots is None:
-                        slots = [None] * 7
+                        slots = [None] * hist7d_days
                         hist7d[iid] = slots
                     slots[idx] = price
 
