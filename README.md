@@ -28,8 +28,8 @@ When new hourly data is published, it downloads one pre-built file covering all 
 | Item | Size | Notes |
 |---|---:|---|
 | 15-minute check when unchanged | `0 KB` | Skips downloads and disk writes cleanly |
-| Hourly update download | `3.06 MB` | One compressed bundle when new prices arrive |
-| WoW add-on folder (`MerchantMaster_Snapshots`) | `8.01 MB` | Written directly inside `Interface/AddOns` |
+| Hourly update download | `7.74 MB` | One compressed bundle when new prices arrive |
+| WoW add-on folder (`MerchantMaster_Snapshots`) | `22.57 MB` | Written directly inside `Interface/AddOns` (100% 7x24 heatmaps + equipment) |
 | Local Sync settings folder | `0.4 KB` | Stores only sync state (no local database) |
 
 ---
