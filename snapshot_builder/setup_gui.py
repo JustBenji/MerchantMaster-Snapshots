@@ -553,7 +553,7 @@ def _build_demo_gui_state() -> Dict[str, Any]:
         "github_tag": DEFAULT_GITHUB_TAG,
         "interval_minutes": 15,
         "retention_days": 30,
-        "max_export_mb": 16,
+        "max_export_mb": 32,
         "db_path": r"%LOCALAPPDATA%\MerchantMaster\snapshots.sqlite3",
         "out_dir": r"C:\Program Files (x86)\World of Warcraft\_forever_\Interface\AddOns\MerchantMaster_Snapshots",
         "houses": ["2:114=Normal-Horde"],

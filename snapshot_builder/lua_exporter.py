@@ -126,7 +126,7 @@ local function buildSetupCommands(cfg)
 
 	local intervalMin = max(1, min(1439, floor(tonumber(opts.intervalMin) or 15)))
 	local retentionDays = max(7, min(365, floor(tonumber(opts.retentionDays) or 30)))
-	local maxExportMB = max(2, min(64, floor(tonumber(opts.maxExportMB) or 8)))
+	local maxExportMB = max(2, min(64, floor(tonumber(opts.maxExportMB) or 32)))
 	local dbPath = safeStr(opts.dbPath, ""):match("^%s*(.-)%s*$")
 	local outDir = safeStr(opts.outDir, ""):match("^%s*(.-)%s*$")
 
@@ -455,8 +455,13 @@ def _prioritize_catalog_first(
     id_fn: Any,
     non_cat_key: Any,
 ) -> List[Any]:
-    """Order catalog items first (sorted by item_id), then non-catalog by non_cat_key."""
-    cat = sorted((x for x in items if id_fn(x) in catalog_ids), key=id_fn)
+    """Order catalog items first, then non-catalog, both ranked by activity/priority key.
+
+    Ranking catalog items by ``non_cat_key`` (volume/samples descending, then item_id)
+    instead of raw ascending ``item_id`` ensures high-ID WoW Forever custom items
+    (>= 200000) are not starved behind low-volume low-ID items if the byte cap tightens.
+    """
+    cat = sorted((x for x in items if id_fn(x) in catalog_ids), key=non_cat_key)
     non_cat = sorted((x for x in items if id_fn(x) not in catalog_ids), key=non_cat_key)
     return cat + non_cat
 

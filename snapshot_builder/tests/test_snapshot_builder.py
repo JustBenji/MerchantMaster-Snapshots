@@ -2856,6 +2856,128 @@ class TestSchedulerAndCLI(unittest.TestCase):
                 self.assertEqual(db.get_http_cache(nc_url)["last_modified"], lm_old)
                 self.assertEqual(db.get_http_cache(c_url)["last_modified"], lm_old)
 
+    def test_default_32mb_cap_and_prioritize_forever_high_id_catalog_items(self) -> None:
+        from snapshot_builder.config import MAX_EXPORT_BYTES
+        from snapshot_builder.lua_exporter import _prioritize_catalog_first
+
+        self.assertEqual(MAX_EXPORT_BYTES, 32 * 1024 * 1024)
+
+        # High-volume Forever catalog item (>=200000) must rank ahead of low-volume
+        # classic catalog item, while both stay ahead of non-catalog equipment.
+        sample_rows = [
+            {"id": 1728, "qty": 500},
+            {"id": 13468, "qty": 3},
+            {"id": 250350, "qty": 120},
+        ]
+        ordered = _prioritize_catalog_first(
+            sample_rows,
+            catalog_ids={13468, 250350},
+            id_fn=lambda r: r["id"],
+            non_cat_key=lambda r: (-r["qty"], r["id"]),
+        )
+        self.assertEqual([r["id"] for r in ordered], [250350, 13468, 1728])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "forever_cap.sqlite3"
+            out_dir = tmp_path / "MerchantMaster_Snapshots"
+            cat_file = tmp_path / "Data_Recipes.lua"
+            cat_file.write_text(
+                '\tI(13468, "Black Lotus", 0, nil, nil, nil, true)\n'
+                '\tI(250350, "Elixir of Ferocity", 0, nil, nil, nil, true)\n',
+                encoding="utf-8",
+            )
+            t0 = int(datetime(2026, 11, 23, 18, 0, 0, tzinfo=timezone.utc).timestamp())
+            with SnapshotDB(db_path) as db:
+                for hour_off in range(4):
+                    ts = t0 + hour_off * 3600
+                    db.ingest_snapshot(
+                        "Normal-Horde",
+                        "blizzard",
+                        ts,
+                        [
+                            {
+                                "item_id": 13468,
+                                "min_buyout": 50000,
+                                "market_value": 52000,
+                                "qty": 2,
+                                "num_auctions": 1,
+                            },
+                            {
+                                "item_id": 250350,
+                                "min_buyout": 120000,
+                                "market_value": 125000,
+                                "qty": 80,
+                                "num_auctions": 20,
+                            },
+                            {
+                                "item_id": 1728,
+                                "min_buyout": 9000000,
+                                "market_value": 9500000,
+                                "qty": 1,
+                                "num_auctions": 1,
+                            },
+                        ],
+                        tz=timezone.utc,
+                    )
+
+                res = export_snapshot_lua(
+                    db=db,
+                    out_dir=out_dir,
+                    catalog_path=cat_file,
+                    retention_days=30,
+                    now_ts=t0 + 4 * 3600,
+                )
+                self.assertFalse(res["truncated"])
+                econ_stats = res["economies"]["Normal-Horde"]
+                self.assertEqual(econ_stats["item_count"], 3)
+                self.assertEqual(econ_stats["heatmap_count"], 3)
+
+                snap_lua = out_dir / "SnapshotData.lua"
+                raw_txt = snap_lua.read_text(encoding="ascii")
+                self.assertIn("exportCapBytes=33554432", raw_txt)
+                self.assertIn("truncated=false", raw_txt)
+                h7_lines = [ln for ln in raw_txt.splitlines() if '"HEAT7X24"' in ln]
+                self.assertEqual(len(h7_lines), 1)
+                h7 = h7_lines[0]
+                self.assertIn("250350:", h7)
+                self.assertIn("13468:", h7)
+                self.assertIn("1728:", h7)
+                self.assertLess(h7.index("250350:"), h7.index("13468:"))
+                self.assertLess(h7.index("13468:"), h7.index("1728:"))
+
+                # Tight cap fitting only 1 HEAT7X24 item retains high-volume Forever 250350
+                non_h7_bytes = sum(
+                    len((ln + "\n").encode("ascii"))
+                    for ln in raw_txt.splitlines()
+                    if '"HEAT7X24"' not in ln
+                )
+                first_entry = h7.split("[[", 1)[1].split("]]", 1)[0].split(";")[0]
+                wrapper_len = len(
+                    'select(2, ...).LoadSnapshots("HEAT7X24", "Normal-Horde", [[]])\n'
+                )
+                tight_cap = non_h7_bytes + wrapper_len + len(first_entry) + 12
+                res_tight = export_snapshot_lua(
+                    db=db,
+                    out_dir=out_dir,
+                    catalog_path=cat_file,
+                    retention_days=30,
+                    max_export_bytes=tight_cap,
+                    now_ts=t0 + 4 * 3600,
+                )
+                self.assertTrue(res_tight["truncated"])
+                self.assertEqual(
+                    res_tight["economies"]["Normal-Horde"]["heatmap_count"], 1
+                )
+                tight_h7 = [
+                    ln
+                    for ln in snap_lua.read_text(encoding="ascii").splitlines()
+                    if '"HEAT7X24"' in ln
+                ][0]
+                self.assertIn("250350:", tight_h7)
+                self.assertNotIn("13468:", tight_h7)
+                self.assertNotIn("1728:", tight_h7)
+
 
 if __name__ == "__main__":
     unittest.main()

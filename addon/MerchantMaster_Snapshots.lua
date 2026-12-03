@@ -75,7 +75,7 @@ local function buildSetupCommands(cfg)
 
 	local intervalMin = max(1, min(1439, floor(tonumber(opts.intervalMin) or 15)))
 	local retentionDays = max(7, min(365, floor(tonumber(opts.retentionDays) or 30)))
-	local maxExportMB = max(2, min(64, floor(tonumber(opts.maxExportMB) or 8)))
+	local maxExportMB = max(2, min(64, floor(tonumber(opts.maxExportMB) or 32)))
 	local dbPath = safeStr(opts.dbPath, ""):match("^%s*(.-)%s*$")
 	local outDir = safeStr(opts.outDir, ""):match("^%s*(.-)%s*$")
 
