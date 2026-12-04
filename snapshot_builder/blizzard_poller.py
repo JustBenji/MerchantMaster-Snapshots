@@ -189,11 +189,20 @@ def _parse_blizzard_auctions(
         lots.sort(key=lambda pair: pair[0])
         min_buyout = lots[0][0]
         total_qty = sum(q for _, q in lots)
-        target_qty = max(1, int(math.ceil(total_qty * 0.30)))
+        # Micro-front outlier trim: ignore <=2 tiny low-ball stacks (<=2% of qty) >=15% below next lot
+        clean_lots = lots
+        if len(lots) >= 2 and total_qty >= 20:
+            q_front = lots[0][1]
+            p_front = lots[0][0]
+            p_next = lots[1][0]
+            if q_front <= min(2, total_qty // 50) and p_next >= int(math.ceil(p_front * 1.15)):
+                clean_lots = lots[1:]
+        clean_qty = sum(q for _, q in clean_lots) or total_qty
+        target_qty = max(1, int(math.ceil(clean_qty * 0.30)))
 
         remaining = target_qty
         weighted_sum = 0
-        for unit_p, q in lots:
+        for unit_p, q in clean_lots:
             take = q if q <= remaining else remaining
             weighted_sum += unit_p * take
             remaining -= take

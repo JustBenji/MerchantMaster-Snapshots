@@ -1283,7 +1283,7 @@ f1("MerchantMaster_Snapshots", ns)
 local f2 = assert(loadfile(arg[2]))
 f2("MerchantMaster_Snapshots", ns)
 
-assert(#calls == 7, "expected 7 LoadSnapshots calls, got " .. tostring(#calls))
+assert(#calls == 8, "expected 8 LoadSnapshots calls, got " .. tostring(#calls))
 assert(calls[1].tag == "SYSTEM" and calls[1].econ == "_global")
 assert(calls[2].tag == "META" and calls[2].econ == "Normal-Horde")
 local metaFn = assert(loadstring(calls[2].data))
@@ -1309,12 +1309,13 @@ assert(latest[13468].minB == 90000 and latest[13468].dt == 0)
 assert(latest[55555].minB == 1073741824 + 77777)
 assert(latest[55555].dt > 0)
 
-assert(calls[4].tag == "HIST24")
-assert(calls[5].tag == "HIST7D")
+assert(calls[4].tag == "MACRO")
+assert(calls[5].tag == "HIST24")
+assert(calls[6].tag == "HIST7D")
 
-assert(calls[6].tag == "HEAT24")
+assert(calls[7].tag == "HEAT24")
 local h24 = {}
-for rec in string.gmatch(calls[6].data, "[^;]+") do
+for rec in string.gmatch(calls[7].data, "[^;]+") do
     local id, head, tail = string.match(rec, "^(%d+):([^|]+)|(.*)$")
     assert(id and head and tail, "bad HEAT24 rec: " .. rec)
     local commas = 0
@@ -1324,9 +1325,9 @@ for rec in string.gmatch(calls[6].data, "[^;]+") do
 end
 assert(h24[13468] ~= nil and h24[55555] ~= nil)
 
-assert(calls[7].tag == "HEAT7X24")
+assert(calls[8].tag == "HEAT7X24")
 local h7 = {}
-for rec in string.gmatch(calls[7].data, "[^;]+") do
+for rec in string.gmatch(calls[8].data, "[^;]+") do
     local id, body = string.match(rec, "^(%d+):(.*)$")
     assert(id and body, "bad HEAT7X24 rec: " .. rec)
     local cells = {}
@@ -1480,7 +1481,7 @@ local ns = {}
 assert(loadfile(arg[1]))("MerchantMaster_Snapshots", ns)
 assert(loadfile(arg[2]))("MerchantMaster_Snapshots", ns)
 
-assert(#calls == 9, "expected 9 LoadSnapshots calls, got " .. tostring(#calls))
+assert(#calls == 10, "expected 10 LoadSnapshots calls, got " .. tostring(#calls))
 local metaFn = assert(loadstring(byTag["META"]))
 setfenv(metaFn, {})
 local meta = metaFn()
@@ -1518,7 +1519,7 @@ for rec in string.gmatch(byTag["VELOCITY"], "[^;]+") do
     }
 end
 assert(vel[13468].estDailyX1000 == 72000 and vel[13468].obsHours == 1 and vel[13468].confidence == 1 and vel[13468].raw7d == 3)
-assert(vel[55555].estDailyX1000 == 13200 and vel[55555].obsHours == 1 and vel[55555].confidence == 1 and vel[55555].raw7d == 1)
+assert(vel[55555].estDailyX1000 == 24000 and vel[55555].obsHours == 1 and vel[55555].confidence == 1 and vel[55555].raw7d == 1)
 print("LUA51_DEPTH_VELOCITY_OK")
 """,
                     encoding="utf-8",

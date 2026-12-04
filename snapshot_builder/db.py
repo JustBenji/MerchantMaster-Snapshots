@@ -151,6 +151,23 @@ CREATE TABLE IF NOT EXISTS velocity_windows (
     PRIMARY KEY (economy_key, ts)
 );
 
+CREATE TABLE IF NOT EXISTS segment_flow_obs (
+    economy_key   TEXT NOT NULL,
+    ts            INTEGER NOT NULL,
+    segment_key   TEXT NOT NULL,
+    dt_hours      REAL NOT NULL,
+    active_lots   INTEGER NOT NULL DEFAULT 0,
+    moving_items  INTEGER NOT NULL DEFAULT 0,
+    new_qty       INTEGER NOT NULL DEFAULT 0,
+    est_sold      REAL NOT NULL DEFAULT 0.0,
+    est_cancelled REAL NOT NULL DEFAULT 0.0,
+    short_expired INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (economy_key, ts, segment_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_segment_flow_obs_econ_ts
+    ON segment_flow_obs(economy_key, ts);
+
 CREATE TABLE IF NOT EXISTS builder_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -665,6 +682,9 @@ class SnapshotDB:
             self.conn.execute(
                 "DELETE FROM velocity_windows WHERE ts < ?", (cutoff,)
             )
+            self.conn.execute(
+                "DELETE FROM segment_flow_obs WHERE ts < ?", (cutoff,)
+            )
             deleted = int(cur_snap.rowcount) + int(cur_vel.rowcount)
             if deleted > 0:
                 self._delete_meta_prefix_locked("heatmap_mode:")
@@ -1083,15 +1103,24 @@ class SnapshotDB:
                     # prev_stats[iid] = [min_price, total_qty, {unit_price: qty}]
                     prev_stats: Dict[int, List[Any]] = {}
                     prev_stats_get = prev_stats.get
+                    prev_aids: Set[int] = set()
+                    surviving_untouched_min: Dict[int, int] = {}
+                    is_multi_unit_item: Set[int] = set()
                     vanished_by_item: Dict[int, int] = {}
                     vanished_get = vanished_by_item.get
-                    vanished_multi_by_item: Dict[int, int] = {}
-                    vanished_multi_get = vanished_multi_by_item.get
+                    partial_shrink_by_item: Dict[int, int] = {}
+                    partial_get = partial_shrink_by_item.get
+                    short_expired_by_item: Dict[int, int] = {}
+                    exp_get = short_expired_by_item.get
+                    vanished_multi_lots_by_item: Dict[int, List[Tuple[int, int]]] = {}
                     vanished_single_by_item: Dict[int, List[int]] = {}
                     vanished_single_get = vanished_single_by_item.get
                     new_lots_get = new_lots_map.get
 
                     for aid, iid, up, prev_qty, raw_tl in tuple_cur:
+                        prev_aids.add(aid)
+                        if prev_qty > 1:
+                            is_multi_unit_item.add(iid)
                         st = prev_stats_get(iid)
                         if st is None:
                             prev_stats[iid] = [up, prev_qty, {up: prev_qty}]
@@ -1101,6 +1130,14 @@ class SnapshotDB:
                             st[1] += prev_qty
                             bp = st[2]
                             bp[up] = bp.get(up, 0) + prev_qty
+
+                        new_entry = new_lots_get(aid)
+                        if new_entry is not None and new_entry[2] > 1:
+                            is_multi_unit_item.add(iid)
+                        if new_entry is not None and new_entry[2] == prev_qty:
+                            cur_surv = surviving_untouched_min.get(iid)
+                            if cur_surv is None or up < cur_surv:
+                                surviving_untouched_min[iid] = up
 
                         if raw_tl == "LONG" or raw_tl == "VERY_LONG":
                             eligible = True
@@ -1113,28 +1150,32 @@ class SnapshotDB:
                             eligible = (tl in ("LONG", "VERY_LONG")) or (
                                 tl == "MEDIUM" and allow_medium
                             )
-                        if not eligible:
-                            continue
 
-                        new_entry = new_lots_get(aid)
                         if new_entry is None:
                             vanished = prev_qty
                         elif new_entry[2] < prev_qty:
                             vanished = prev_qty - new_entry[2]
                         else:
                             vanished = 0
+
+                        if not eligible:
+                            if vanished > 0:
+                                short_expired_by_item[iid] = exp_get(iid, 0) + vanished
+                            continue
+
                         if vanished > 0:
                             vanished_by_item[iid] = vanished_get(iid, 0) + vanished
-                            if prev_qty == 1 and vanished == 1:
+                            if new_entry is not None and new_entry[2] < prev_qty:
+                                # Partial stack shrink on existing auction_id: exact sale (w = 1.00)
+                                partial_shrink_by_item[iid] = partial_get(iid, 0) + vanished
+                            elif prev_qty == 1 and vanished == 1:
                                 s_list = vanished_single_get(iid)
                                 if s_list is None:
                                     vanished_single_by_item[iid] = [up]
                                 else:
                                     s_list.append(up)
                             else:
-                                vanished_multi_by_item[iid] = (
-                                    vanished_multi_get(iid, 0) + vanished
-                                )
+                                vanished_multi_lots_by_item.setdefault(iid, []).append((up, vanished))
                     tuple_cur.close()
 
                     single_iids = (
@@ -1185,6 +1226,7 @@ class SnapshotDB:
                             )
 
                     obs_tuples: List[Tuple[Any, ...]] = []
+                    item_flow_stats: Dict[int, Tuple[float, float]] = {}
                     for iid in sorted(vanished_by_item.keys()):
                         raw_vanished = vanished_by_item[iid]
                         pst = prev_stats_get(iid)
@@ -1207,7 +1249,16 @@ class SnapshotDB:
                             else:
                                 base_weight = 0.20
 
-                        weighted_sold = vanished_multi_by_item.get(iid, 0) * base_weight
+                        # Partial-stack shrinks count 100% as sales (cannot partial cancel/expire in WoW AH).
+                        weighted_sold = float(partial_shrink_by_item.get(iid, 0))
+                        # Apply Commodity FIFO Price-Ceiling Theorem: vanished lots above an untouched
+                        # surviving commodity lot must be cancelled (w = 0).
+                        p_surv = surviving_untouched_min.get(iid) if (iid in is_multi_unit_item) else None
+                        for lot_up, lot_van in vanished_multi_lots_by_item.get(iid) or ():
+                            if p_surv is not None and lot_up > p_surv:
+                                continue
+                            weighted_sold += lot_van * base_weight
+
                         single_prices = vanished_single_by_item.get(iid)
                         if single_prices:
                             prev_pref = prev_prefix_by_item[iid]
@@ -1217,6 +1268,8 @@ class SnapshotDB:
                             )
                             credited_tier = 0
                             for lot_price in sorted(single_prices):
+                                if p_surv is not None and lot_price > p_surv:
+                                    continue
                                 prev_tier = _qty_at_or_below(prev_pref, lot_price)
                                 new_tier = _qty_at_or_below(new_pref, lot_price)
                                 net_drop = prev_tier - new_tier
@@ -1226,6 +1279,8 @@ class SnapshotDB:
                                 else:
                                     weighted_sold += base_weight
 
+                        weighted_sold = min(float(raw_vanished), weighted_sold)
+                        item_flow_stats[iid] = (weighted_sold, max(0.0, float(raw_vanished) - weighted_sold))
                         obs_tuples.append(
                             (
                                 economy_key,
@@ -1249,6 +1304,55 @@ class SnapshotDB:
                             obs_tuples,
                         )
                     obs_items = len(obs_tuples)
+
+                    # Persist exact segment flow rollup into segment_flow_obs
+                    from .macro_aggregator import SEGMENTS, classify_item_segments, load_db2_class_map
+
+                    cmap = load_db2_class_map()
+                    seg_acc: Dict[str, List[float]] = {
+                        s: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] for s in SEGMENTS
+                    }  # [active_lots, moving_items, new_qty, est_sold, est_cancelled, short_expired]
+                    moving_seen: Dict[str, Set[int]] = {s: set() for s in SEGMENTS}
+                    for aid, (iid, _up, qty, _tl) in new_lots_map.items():
+                        is_new = aid not in prev_aids
+                        for s in classify_item_segments(iid, cmap):
+                            seg_acc[s][0] += 1.0
+                            if is_new:
+                                seg_acc[s][2] += float(qty)
+                    for iid, (ws, wc) in item_flow_stats.items():
+                        for s in classify_item_segments(iid, cmap):
+                            seg_acc[s][3] += ws
+                            seg_acc[s][4] += wc
+                            if ws > 0.0:
+                                moving_seen[s].add(iid)
+                    for iid, exp_q in short_expired_by_item.items():
+                        for s in classify_item_segments(iid, cmap):
+                            seg_acc[s][5] += float(exp_q)
+                    flow_tuples = [
+                        (
+                            economy_key,
+                            snap_ts,
+                            s,
+                            dt_hours,
+                            int(seg_acc[s][0]),
+                            len(moving_seen[s]),
+                            int(seg_acc[s][2]),
+                            float(seg_acc[s][3]),
+                            float(seg_acc[s][4]),
+                            int(seg_acc[s][5]),
+                        )
+                        for s in SEGMENTS
+                    ]
+                    self.conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO segment_flow_obs (
+                            economy_key, ts, segment_key, dt_hours,
+                            active_lots, moving_items, new_qty, est_sold,
+                            est_cancelled, short_expired
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        flow_tuples,
+                    )
                 else:
                     status = "gap_skipped"
 

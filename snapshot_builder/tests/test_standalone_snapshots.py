@@ -711,7 +711,7 @@ setfenv(sysFn, {})
 local sys = sysFn()
 assert(sys.sourceMode == "blizzard", "expected sourceMode=blizzard")
 assert(sys.includeTsm == nil and sys.tsmRuns == nil and sys.regsaleRuns == nil, "TSM fields leaked in SYSTEM")
-assert(#sys.tables == 11, "expected 11 tables, got " .. tostring(#sys.tables))
+assert(#sys.tables == 12, "expected 12 tables, got " .. tostring(#sys.tables))
 
 local metaFn = assert(loadstring(byTag["META"]))
 setfenv(metaFn, {})

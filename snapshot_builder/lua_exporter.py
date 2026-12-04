@@ -24,6 +24,7 @@ from .config import (
     load_runner_config,
 )
 from .db import SnapshotDB
+from .macro_aggregator import build_macro_summary, format_macro_lua_payload, load_db2_class_map
 from .scheduler import DEFAULT_INTERVAL_MINUTES, task_status
 
 DEPTH_CHUNK_SIZE = 400
@@ -1008,6 +1009,18 @@ def export_snapshot_lua(
             velocity_entries = []
             velocity_obs_hours = 0
 
+        macro_line = ""
+        if is_full_history:
+            macro_sum = build_macro_summary(
+                db.conn,
+                economy_key=econ,
+                now_ts=ref_ts,
+                retention_days=retention_days,
+                class_map=load_db2_class_map(),
+            )
+            if macro_sum is not None:
+                macro_line = _wrap_call("MACRO", econ, format_macro_lua_payload(macro_sum))
+
         # Estimate META line size conservatively (we finalize exact counts after cap).
         meta_placeholder = _wrap_call(
             "META",
@@ -1035,6 +1048,8 @@ def export_snapshot_lua(
                 "item_count": 0,
                 "latest_entries": latest_entries,
                 "latest_lines": [],
+                "macro_line": macro_line,
+                "macro_emitted": False,
                 "hist24_entries": hist24_entries,
                 "hist24_lines": [],
                 "hist24_count": 0,
@@ -1083,6 +1098,12 @@ def export_snapshot_lua(
         )
         if tier_trunc:
             truncated = True
+        if res_meta and tag == "LATEST":
+            for plan in full_plans:
+                m_line = plan.get("macro_line") or ""
+                if plan["emit_economy"] and m_line and len(m_line) <= remaining_bytes:
+                    plan["macro_emitted"] = True
+                    remaining_bytes -= len(m_line)
 
     if remaining_bytes > 0:
         for plan in full_plans:
@@ -1131,6 +1152,8 @@ def export_snapshot_lua(
             )
             body_parts.append(_wrap_call("META", econ, meta_payload))
             body_parts.extend(plan["latest_lines"])
+            if plan.get("macro_emitted") and plan.get("macro_line"):
+                body_parts.append(plan["macro_line"])
             body_parts.extend(plan["hist24_lines"])
             body_parts.extend(plan["hist7d_lines"])
             body_parts.extend(plan["depth_lines"])
