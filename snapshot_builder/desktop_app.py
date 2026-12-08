@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, Optional
+import webbrowser
 
 from .config import (
     DEFAULT_GITHUB_REPO,
@@ -38,10 +39,18 @@ from .lua_exporter import (
     ensure_companion_addon_files,
     is_snapshot_lua_populated,
 )
+from .self_update import (
+    APP_RELEASE_REPO,
+    check_latest_release,
+    download_update_asset,
+    resolve_self_update_target,
+    schedule_self_update,
+)
 
 APP_NAME = "MerchantMasterSync"
-APP_VERSION = "2.2.2"
+APP_VERSION = "2.3.0"
 DEFAULT_INTERVAL_MINUTES = 15
+UPDATE_CHECK_INTERVAL_SECONDS = 6 * 3600
 _AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
@@ -265,7 +274,7 @@ def schedule_self_recycle(
             encoding="utf-8",
         )
         flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)) | int(
-            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         )
         subprocess.Popen(
             [
@@ -369,6 +378,11 @@ class SyncAppController:
         autostart_setter: Optional[Callable[[bool], bool]] = None,
         sync_fn: Optional[Callable[..., Dict[str, Any]]] = None,
         on_state_change: Optional[Callable[[Dict[str, Any]], None]] = None,
+        update_check_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        update_download_fn: Optional[Callable[..., Path]] = None,
+        update_target_fn: Optional[Callable[[], Optional[Path]]] = None,
+        update_schedule_fn: Optional[Callable[..., bool]] = None,
+        open_url_fn: Optional[Callable[[str], Any]] = None,
     ) -> None:
         self._cfg_path = Path(runner_config_path) if runner_config_path is not None else None
         cfg = load_runner_config(self._cfg_path)
@@ -394,8 +408,14 @@ class SyncAppController:
         self._autostart_setter = autostart_setter or set_autostart_enabled
         self._sync_fn = sync_fn or pull_prebuilt_lua_from_github
         self._on_state_change = on_state_change
+        self._update_check_fn = update_check_fn or check_latest_release
+        self._update_download_fn = update_download_fn or download_update_asset
+        self._update_target_fn = update_target_fn or resolve_self_update_target
+        self._update_schedule_fn = update_schedule_fn or schedule_self_update
+        self._open_url_fn = open_url_fn or webbrowser.open
 
         self._lock = threading.Lock()
+        self._update_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
@@ -411,6 +431,15 @@ class SyncAppController:
         self._db_human = "0 KB"
         self._realm_count = 0
         self._cleaned_waiting = False
+
+        self._update_status = "idle"
+        self._update_available = False
+        self._update_version = ""
+        self._update_message = ""
+        self._update_release_url = f"https://github.com/{APP_RELEASE_REPO}/releases/latest"
+        self._update_asset: Optional[Dict[str, Any]] = None
+        self._update_last_checked_at: Optional[float] = None
+        self._update_busy = False
 
         self._hydrate_existing_state()
 
@@ -587,6 +616,11 @@ class SyncAppController:
                 f"Last pull: {self._last_download_human}"
             )
 
+            try:
+                can_self_install = bool(self._update_target_fn() is not None and self._update_asset)
+            except Exception:
+                can_self_install = False
+
             return {
                 "status": status,
                 "title": title,
@@ -604,6 +638,13 @@ class SyncAppController:
                 "details_text": details_text,
                 "next_check_label": next_label,
                 "version_label": f"v{APP_VERSION}",
+                "update_status": self._update_status,
+                "update_available": self._update_available,
+                "update_version": self._update_version,
+                "update_message": self._update_message,
+                "update_release_url": self._update_release_url,
+                "update_can_self_install": can_self_install,
+                "update_busy": self._update_busy,
             }
 
     def set_wow_folder(self, chosen_path: Path | str) -> Dict[str, Any]:
@@ -737,9 +778,172 @@ class SyncAppController:
             self._lock.release()
         return self._notify()
 
+    def _run_update_check_locked(self, manual: bool = False) -> Dict[str, Any]:
+        if manual:
+            with self._state_lock:
+                self._update_busy = True
+                self._update_status = "checking"
+                self._update_message = "Checking for updates..."
+            self._notify()
+
+        res = self._update_check_fn(current_version=APP_VERSION, repo=APP_RELEASE_REPO)
+        now_val = time.time()
+        with self._state_lock:
+            self._update_busy = False
+            self._update_last_checked_at = now_val
+            if not res.get("ok"):
+                if manual or self._update_available:
+                    self._update_status = "error" if not self._update_available else "available"
+                    if not self._update_available:
+                        self._update_message = "Could not check GitHub for updates."
+                return res
+
+            rel_url = str(res.get("release_url") or self._update_release_url).strip()
+            self._update_release_url = rel_url
+            if res.get("update_available"):
+                ver = str(res.get("latest_version") or "").strip()
+                self._update_status = "available"
+                self._update_available = True
+                self._update_version = ver
+                self._update_asset = res.get("asset")
+                self._update_message = f"Update v{ver} ready to install"
+            else:
+                self._update_available = False
+                self._update_version = ""
+                self._update_asset = None
+                if manual:
+                    self._update_status = "up_to_date"
+                    self._update_message = f"Up to date (v{APP_VERSION})"
+                else:
+                    self._update_status = "idle"
+                    self._update_message = ""
+        return res
+
+    def check_for_updates(self, manual: bool = False) -> Dict[str, Any]:
+        """Check GitHub Releases for a newer MerchantMasterSync version."""
+        if not self._update_lock.acquire(blocking=False):
+            return self.get_state()
+        try:
+            self._run_update_check_locked(manual=manual)
+        except Exception:
+            with self._state_lock:
+                self._update_busy = False
+                if manual:
+                    self._update_status = "error"
+                    self._update_message = "Could not check GitHub for updates."
+        finally:
+            self._update_lock.release()
+        return self._notify()
+
+    def dismiss_update_notice(self) -> Dict[str, Any]:
+        """Clear non-blocking update status banners like up_to_date/error."""
+        with self._state_lock:
+            if not self._update_busy and not self._update_available:
+                self._update_status = "idle"
+                self._update_message = ""
+        return self._notify()
+
+    def install_update(
+        self,
+        on_ready_to_quit: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Any]:
+        """Download, verify, and schedule replacement + relaunch of frozen MerchantMasterSync."""
+        if not self._update_lock.acquire(blocking=False):
+            return self.get_state()
+        try:
+            with self._state_lock:
+                asset = self._update_asset
+                latest_ver = self._update_version
+                rel_url = self._update_release_url
+            if not self._update_available or not asset:
+                check_res = self._run_update_check_locked(manual=True)
+                if not check_res.get("ok"):
+                    return self._notify()
+                with self._state_lock:
+                    asset = self._update_asset
+                    latest_ver = self._update_version
+                    rel_url = self._update_release_url
+                    if not self._update_available:
+                        return self._notify()
+
+            target = self._update_target_fn()
+            if target is None or not isinstance(asset, dict) or not asset.get("url"):
+                try:
+                    if rel_url.startswith(f"https://github.com/{APP_RELEASE_REPO}/"):
+                        self._open_url_fn(rel_url)
+                except Exception:
+                    pass
+                with self._state_lock:
+                    self._update_busy = False
+                    self._update_status = "available"
+                    self._update_message = f"Opened v{latest_ver or 'latest'} release page in browser"
+                return self._notify()
+
+            staged_path = target.parent / f".{target.name}.update.tmp"
+            last_pct = {"val": -1, "ts": 0.0}
+
+            def _on_progress(downloaded: int, total: int) -> None:
+                now_t = time.monotonic()
+                if total > 0:
+                    pct = min(100, int((downloaded * 100) / total))
+                    if pct != last_pct["val"] and (pct in (0, 100) or pct - last_pct["val"] >= 5 or now_t - last_pct["ts"] >= 0.25):
+                        last_pct["val"] = pct
+                        last_pct["ts"] = now_t
+                        with self._state_lock:
+                            self._update_message = f"Downloading v{latest_ver}... {pct}%"
+                        self._notify()
+                elif now_t - last_pct["ts"] >= 0.35:
+                    last_pct["ts"] = now_t
+                    with self._state_lock:
+                        self._update_message = f"Downloading v{latest_ver}... {format_bytes_decimal(downloaded)}"
+                    self._notify()
+
+            with self._state_lock:
+                self._update_busy = True
+                self._update_status = "downloading"
+                self._update_message = f"Downloading v{latest_ver}..."
+            self._notify()
+
+            self._update_download_fn(
+                str(asset["url"]),
+                staged_path,
+                expected_sha256=asset.get("sha256"),
+                expected_size=asset.get("size"),
+                on_progress=_on_progress,
+            )
+
+            with self._state_lock:
+                self._update_status = "installing"
+                self._update_message = f"Installing v{latest_ver} & restarting..."
+            self._notify()
+
+            self.stop()
+            scheduled = bool(self._update_schedule_fn(target, staged_path))
+            if not scheduled:
+                raise RuntimeError("Could not start update helper.")
+            with self._state_lock:
+                self._update_busy = False
+            if on_ready_to_quit is not None:
+                on_ready_to_quit()
+        except Exception as exc:
+            with self._state_lock:
+                self._update_busy = False
+                self._update_status = "error"
+                msg = str(exc or "").strip()
+                self._update_message = msg if len(msg) <= 96 else "Update download failed. Click Update to retry."
+        finally:
+            self._update_lock.release()
+        return self._notify()
+
     def start_background_loop(self, sync_immediately: bool = True) -> None:
         if self._worker_thread is not None and self._worker_thread.is_alive():
             return
+
+        def _startup_update_check() -> None:
+            if not self._stop_event.wait(2.0):
+                self.check_for_updates(manual=False)
+
+        threading.Thread(target=_startup_update_check, daemon=True, name="mm-update-init").start()
 
         def _loop() -> None:
             if (
@@ -750,6 +954,11 @@ class SyncAppController:
             ):
                 self.sync_once(force=False)
             while not self._stop_event.wait(30.0):
+                if (
+                    self._update_last_checked_at is None
+                    or (time.time() - self._update_last_checked_at) >= UPDATE_CHECK_INTERVAL_SECONDS
+                ):
+                    self.check_for_updates(manual=False)
                 if not self.auto_sync or self.out_dir is None or self._cleaned_waiting:
                     continue
                 if self._next_check_at is None or time.time() >= self._next_check_at:
@@ -816,10 +1025,12 @@ class _BridgeApi:
         controller: SyncAppController,
         pick_folder_fn: Callable[[], Optional[str]],
         uninstall_fn: Optional[Callable[[bool], Dict[str, Any]]] = None,
+        install_update_fn: Optional[Callable[[], Dict[str, Any]]] = None,
     ) -> None:
         self._ctrl = controller
         self._pick_folder = pick_folder_fn
         self._uninstall_fn = uninstall_fn
+        self._install_update_fn = install_update_fn
 
     def get_state(self) -> Dict[str, Any]:
         return self._ctrl.get_state()
@@ -852,6 +1063,20 @@ class _BridgeApi:
         if picked:
             self._ctrl.set_wow_folder(picked)
             threading.Thread(target=self._ctrl.sync_once, kwargs={"force": False}, daemon=True).start()
+        return self._ctrl.get_state()
+
+    def check_for_updates(self) -> Dict[str, Any]:
+        threading.Thread(target=self._ctrl.check_for_updates, kwargs={"manual": True}, daemon=True).start()
+        return self._ctrl.get_state()
+
+    def dismiss_update_notice(self) -> Dict[str, Any]:
+        return self._ctrl.dismiss_update_notice()
+
+    def install_update(self) -> Dict[str, Any]:
+        if self._install_update_fn is not None:
+            threading.Thread(target=self._install_update_fn, daemon=True).start()
+        else:
+            threading.Thread(target=self._ctrl.install_update, daemon=True).start()
         return self._ctrl.get_state()
 
 
@@ -935,7 +1160,15 @@ def _run_desktop_gui(args: argparse.Namespace) -> int:
         threading.Timer(0.25, _quit_app).start()
         return res
 
-    api = _BridgeApi(ctrl, _pick_folder, uninstall_fn=_do_uninstall)
+    def _do_install_update() -> Dict[str, Any]:
+        return ctrl.install_update(on_ready_to_quit=lambda: threading.Timer(0.25, _quit_app).start())
+
+    api = _BridgeApi(
+        ctrl,
+        _pick_folder,
+        uninstall_fn=_do_uninstall,
+        install_update_fn=_do_install_update,
+    )
 
     def _on_state_change(st: Dict[str, Any]) -> None:
         tray = window_holder.get("tray")
@@ -989,7 +1222,7 @@ def _run_desktop_gui(args: argparse.Namespace) -> int:
         url=ui_file.as_uri(),
         js_api=api,
         width=500,
-        height=652,
+        height=692,
         resizable=False,
         background_color="#111215",
         hidden=bool(args.minimized),
@@ -1010,6 +1243,7 @@ def _run_desktop_gui(args: argparse.Namespace) -> int:
     menu = pystray.Menu(
         pystray.MenuItem(f"Open {APP_NAME}", _show_window, default=True),
         pystray.MenuItem("Sync Now", lambda *_: threading.Thread(target=ctrl.sync_once, daemon=True).start()),
+        pystray.MenuItem("Check for Updates", lambda *_: threading.Thread(target=ctrl.check_for_updates, kwargs={"manual": True}, daemon=True).start()),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Quit", _quit_app),
     )

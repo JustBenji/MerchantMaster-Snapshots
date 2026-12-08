@@ -112,7 +112,76 @@
     border: 1px solid var(--border);
     border-radius: 999px;
     padding: 3px 9px;
+    cursor: pointer;
+    transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
   }
+  .header-tag:hover { background: rgba(255, 255, 255, 0.10); color: var(--text-sec); }
+  .header-tag.has-update {
+    color: #7cc0ff;
+    background: rgba(10, 132, 255, 0.16);
+    border-color: rgba(10, 132, 255, 0.42);
+  }
+
+  .update-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    border-radius: var(--r-md);
+    background: rgba(10, 132, 255, 0.12);
+    border: 1px solid rgba(10, 132, 255, 0.30);
+    font-size: 11.5px;
+    color: var(--text);
+  }
+  .update-banner.visible { display: flex; }
+  .update-banner.is-muted {
+    background: var(--card-inner);
+    border-color: var(--border);
+    color: var(--text-sec);
+  }
+  .update-banner.is-error {
+    background: rgba(255, 69, 58, 0.11);
+    border-color: rgba(255, 69, 58, 0.30);
+    color: #ff9c96;
+  }
+  .update-text {
+    min-width: 0;
+    flex: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-weight: 500;
+  }
+  .update-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .update-btn {
+    border: 0;
+    border-radius: 999px;
+    background: var(--blue);
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 11px;
+    cursor: pointer;
+    transition: filter 120ms ease, opacity 120ms ease;
+  }
+  .update-btn:hover:not(:disabled) { filter: brightness(1.09); }
+  .update-btn:disabled { opacity: 0.55; cursor: default; }
+  .update-close-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 13px;
+    line-height: 1;
+    padding: 2px 4px;
+    cursor: pointer;
+  }
+  .update-close-btn:hover { color: var(--text); }
 
   .card {
     background: var(--card);
@@ -506,6 +575,13 @@
     gap: 10px;
   }
 
+  .details-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
   .details-stats {
     line-height: 1.45;
   }
@@ -524,8 +600,16 @@
         <div class="brand-mark">M</div>
         <span class="brand-title">MerchantMasterSync</span>
       </div>
-      <span class="header-tag" id="badgeVersion">WoW Forever</span>
+      <button class="header-tag" id="badgeVersion" type="button" title="Click to check for updates">WoW Forever</button>
     </header>
+
+    <div class="update-banner" id="updateBanner" role="status" aria-live="polite">
+      <span class="update-text" id="updateText">Update available</span>
+      <div class="update-actions">
+        <button class="update-btn" id="updateActionBtn" type="button">Update Now</button>
+        <button class="update-close-btn" id="updateCloseBtn" type="button" aria-label="Dismiss">×</button>
+      </div>
+    </div>
 
     <section class="card hero" aria-live="polite">
       <div class="orb-wrap">
@@ -577,7 +661,10 @@
     <footer class="footer">
       <div class="details-panel" id="detailsPanel">
         <div class="details-stats" id="detailsStats">Synced file: —</div>
-        <button class="mini-btn" id="rebuildBtn" type="button">Rebuild</button>
+        <div class="details-actions">
+          <button class="mini-btn" id="checkUpdatesBtn" type="button">Check Updates</button>
+          <button class="mini-btn" id="rebuildBtn" type="button">Rebuild</button>
+        </div>
       </div>
       <div class="footer-bar">
         <div class="footer-left">
@@ -696,7 +783,31 @@
         trash_label: "Recycle Bin",
         details_text: "No data synced yet",
         next_check_label: "Waiting for WoW folder",
-        version_label: "v2.2.0",
+        version_label: "v2.3.0",
+      },
+      update: {
+        status: "in_sync",
+        title: "In Sync",
+        subtitle: "12 EU Realms · Checked just now",
+        hint: "Open WoW or type /reload to load your latest prices.",
+        primary_label: "Sync Now",
+        primary_action: "sync",
+        busy: false,
+        wow_display: "...\\_forever_\\Interface\\AddOns",
+        auto_sync: true,
+        autostart: true,
+        has_local_data: true,
+        cleanup_sub: "WoW price pack: 8.39 MB · No local DB",
+        trash_label: "Recycle Bin",
+        details_text: "Synced file: 8.39 MB · 12 EU Realms · Last pull: 0 KB (up to date)",
+        next_check_label: "Next check in 14m",
+        version_label: "v2.3.0",
+        update_status: "available",
+        update_available: true,
+        update_version: "2.3.1",
+        update_message: "Update v2.3.1 ready to install",
+        update_can_self_install: true,
+        update_busy: false,
       },
       syncing: {
         status: "syncing",
@@ -732,6 +843,38 @@
       : (st && st.cleanup_sub ? st.cleanup_sub : "Empty · Ready for a fresh sync");
   }
 
+  function renderUpdateBanner(st) {
+    const banner = $("updateBanner");
+    const badge = $("badgeVersion");
+    const actionBtn = $("updateActionBtn");
+    const closeBtn = $("updateCloseBtn");
+    const uStatus = (st && st.update_status) || "idle";
+    const uAvail = !!(st && st.update_available);
+    const uBusy = !!(st && st.update_busy);
+    const uMsg = (st && st.update_message) || "";
+    const show = uAvail || uStatus === "checking" || uStatus === "downloading" || uStatus === "installing"
+      || ((uStatus === "up_to_date" || uStatus === "error") && !!uMsg);
+
+    badge.classList.toggle("has-update", uAvail);
+    banner.classList.toggle("visible", show);
+    banner.classList.toggle("is-muted", uStatus === "checking" || uStatus === "up_to_date");
+    banner.classList.toggle("is-error", uStatus === "error");
+    if (!show) return;
+
+    $("updateText").textContent = uMsg || (st.update_version ? `Update v${st.update_version} available` : "Checking for updates...");
+    const showAction = (uAvail || uStatus === "downloading" || uStatus === "installing" || (uStatus === "error" && uAvail));
+    actionBtn.style.display = showAction ? "inline-block" : "none";
+    actionBtn.disabled = uBusy || uStatus === "downloading" || uStatus === "installing";
+    if (uStatus === "downloading") {
+      actionBtn.textContent = "Downloading...";
+    } else if (uStatus === "installing") {
+      actionBtn.textContent = "Restarting...";
+    } else {
+      actionBtn.textContent = (st && st.update_can_self_install) ? "Update Now" : "Download";
+    }
+    closeBtn.style.display = (!uBusy && !uAvail && (uStatus === "up_to_date" || uStatus === "error")) ? "inline-block" : "none";
+  }
+
   function renderState(st) {
     if (!st) return;
     currentState = st;
@@ -749,6 +892,7 @@
     $("primaryBtn").disabled = !!st.busy;
     $("changeFolderBtn").disabled = !!st.busy;
     $("rebuildBtn").disabled = !!st.busy;
+    $("checkUpdatesBtn").disabled = !!(st.update_busy);
     $("wowPathLabel").textContent = st.wow_display || "Not selected yet";
     $("autoSyncSwitch").setAttribute("aria-checked", st.auto_sync ? "true" : "false");
     $("autostartSwitch").setAttribute("aria-checked", st.autostart ? "true" : "false");
@@ -756,6 +900,7 @@
       ? "Every 15 min · Ultra-light check"
       : "Paused · Manual sync only";
     renderCleanupButton(st);
+    renderUpdateBanner(st);
     $("detailsStats").textContent = st.details_text || "Synced data: —";
     $("nextCheckLabel").textContent = st.next_check_label || "";
     if (st.version_label) $("badgeVersion").textContent = st.version_label;
@@ -783,6 +928,10 @@
   $("autoSyncSwitch").addEventListener("click", () => callApi("toggle_auto_sync"));
   $("autostartSwitch").addEventListener("click", () => callApi("toggle_autostart"));
   $("rebuildBtn").addEventListener("click", () => callApi("force_rebuild"));
+  $("checkUpdatesBtn").addEventListener("click", () => callApi("check_for_updates"));
+  $("badgeVersion").addEventListener("click", () => callApi("check_for_updates"));
+  $("updateActionBtn").addEventListener("click", () => callApi("install_update"));
+  $("updateCloseBtn").addEventListener("click", () => callApi("dismiss_update_notice"));
   $("cleanupBtn").addEventListener("click", () => {
     if (!currentState || currentState.busy || !currentState.has_local_data) return;
     if (!cleanupArmed) {
