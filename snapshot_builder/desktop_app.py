@@ -40,7 +40,7 @@ from .lua_exporter import (
 )
 
 APP_NAME = "MerchantMasterSync"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.2"
 DEFAULT_INTERVAL_MINUTES = 15
 _AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -341,8 +341,15 @@ def _relative_age(ts: Optional[float], now: Optional[float] = None) -> str:
 def _friendly_error_message(exc: Exception) -> str:
     txt = str(exc or "").strip()
     low = txt.lower()
-    if "urlopen" in low or "timed out" in low or "name resolution" in low or "connection" in low:
-        return "Could not reach GitHub. Check your internet connection and click Retry."
+    if "certificate_verify_failed" in low or "certificate verify failed" in low or "ssl" in low:
+        return "SSL certificate error reaching GitHub. Update MerchantMasterSync or check VPN/antivirus SSL inspection."
+    if "timed out" in low or "timeout" in low:
+        return "Connection to GitHub timed out. Check your connection and click Retry."
+    http_m = re.search(r"http error (\d+)", low)
+    if http_m:
+        return f"GitHub returned HTTP {http_m.group(1)}. Wait a moment and click Retry."
+    if "urlopen" in low or "name resolution" in low or "connection" in low:
+        return "Could not reach GitHub. Check your internet connection or firewall and click Retry."
     if "permission" in low or "access is denied" in low:
         return "Cannot write inside the WoW AddOns folder. Check folder permissions."
     return "Sync hit a snag. Click Retry to try again."

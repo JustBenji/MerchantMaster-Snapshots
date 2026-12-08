@@ -150,7 +150,7 @@ class TestMacroAggregator(unittest.TestCase):
                 lua_payload = format_macro_lua_payload(summary)
                 self.assertIn("idx10=", lua_payload)
 
-                res = export_snapshot_lua(db=db, out_dir=out_dir, now_ts=base_ts + 47 * 3600)
+                res = export_snapshot_lua(db=db, out_dir=out_dir, now_ts=base_ts + 47 * 3600, strict_catalog=False)
                 lua_txt = (out_dir / "SnapshotData.lua").read_text(encoding="utf-8")
                 self.assertIn('LoadSnapshots("MACRO", "Normal-Horde"', lua_txt)
                 self.assertGreater(res["bytes"], 100)

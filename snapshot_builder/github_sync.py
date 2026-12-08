@@ -6,11 +6,13 @@ import csv
 from datetime import datetime, timedelta, timezone
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import os
 from pathlib import Path
 import re
+import ssl
 import tempfile
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -61,6 +63,26 @@ _DAY_FILE_RE = re.compile(r"^mm-day-(\d{4}-\d{2}-\d{2})\.csv\.gz$")
 _HOUR_FILE_RE = re.compile(r"^mm-hour-(\d{4}-\d{2}-\d{2})-(\d{2})\.csv\.gz$")
 _USER_AGENT = "MerchantMaster-SnapshotBuilder/2.0"
 _HTTP_TIMEOUT_S = 60.0
+_RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+_SSL_CONTEXT_CACHE: Optional[ssl.SSLContext] = None
+
+
+def _get_ssl_context() -> ssl.SSLContext:
+    """Return a cached SSLContext using certifi roots when bundled, falling back to system CAs."""
+    global _SSL_CONTEXT_CACHE
+    if _SSL_CONTEXT_CACHE is not None:
+        return _SSL_CONTEXT_CACHE
+    try:
+        import certifi  # type: ignore[import-untyped]
+
+        ca_file = Path(certifi.where())
+        if ca_file.is_file():
+            _SSL_CONTEXT_CACHE = ssl.create_default_context(cafile=str(ca_file))
+            return _SSL_CONTEXT_CACHE
+    except Exception:
+        pass
+    _SSL_CONTEXT_CACHE = ssl.create_default_context()
+    return _SSL_CONTEXT_CACHE
 
 
 def validate_asset_filename(filename: str) -> str:
@@ -190,8 +212,9 @@ def _http_get_conditional(
     etag: Optional[str] = None,
     last_modified: Optional[str] = None,
     timeout: float = _HTTP_TIMEOUT_S,
+    retries: int = 3,
 ) -> Tuple[Optional[bytes], Optional[str], Optional[str], bool]:
-    """Fetch URL with conditional headers; returns (body, last_modified, etag, not_modified)."""
+    """Fetch URL with conditional headers and bounded retries; returns (body, last_modified, etag, not_modified)."""
     hdrs = {
         "User-Agent": _USER_AGENT,
         "Accept": "application/octet-stream, application/json, */*",
@@ -200,17 +223,30 @@ def _http_get_conditional(
         hdrs["If-None-Match"] = str(etag)
     if last_modified:
         hdrs["If-Modified-Since"] = str(last_modified)
-    req = urllib.request.Request(url, method="GET", headers=hdrs)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read()
-            resp_lm = resp.headers.get("Last-Modified")
-            resp_etag = resp.headers.get("ETag")
-            return body, resp_lm, resp_etag, False
-    except urllib.error.HTTPError as exc:
-        if exc.code == 304:
-            return None, last_modified, etag, True
-        raise
+    attempts = max(1, int(retries))
+    ssl_ctx = _get_ssl_context()
+    last_exc: Optional[BaseException] = None
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, method="GET", headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+                body = resp.read()
+                resp_lm = resp.headers.get("Last-Modified")
+                resp_etag = resp.headers.get("ETag")
+                return body, resp_lm, resp_etag, False
+        except urllib.error.HTTPError as exc:
+            if exc.code == 304:
+                return None, last_modified, etag, True
+            last_exc = exc
+            if exc.code not in _RETRYABLE_HTTP_CODES or attempt >= attempts - 1:
+                raise
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.IncompleteRead) as exc:
+            last_exc = exc
+            if attempt >= attempts - 1:
+                raise
+        time.sleep(min(2.0, float(attempt + 1)))
+    assert last_exc is not None
+    raise last_exc
 
 
 def _http_get_bytes(url: str, timeout: float = _HTTP_TIMEOUT_S) -> bytes:
@@ -1177,7 +1213,7 @@ class GitHubReleaseClient:
             headers=self._headers(content_type=content_type),
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=_get_ssl_context()) as resp:
                 raw = resp.read()
                 status = int(resp.status)
                 return status, (json.loads(raw.decode("utf-8")) if raw else None)
@@ -1255,7 +1291,7 @@ class GitHubReleaseClient:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=_get_ssl_context()) as resp:
                 return resp.read()
         except Exception as exc:
             raise RuntimeError(
@@ -1286,7 +1322,7 @@ class GitHubReleaseClient:
             headers=self._headers(content_type=content_type),
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=_get_ssl_context()) as resp:
                 raw = resp.read()
                 parsed = json.loads(raw.decode("utf-8")) if raw else {}
                 return parsed if isinstance(parsed, dict) else {}

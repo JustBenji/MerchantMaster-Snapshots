@@ -1509,5 +1509,60 @@ class TestSetupGuiV2(unittest.TestCase):
             self.assertEqual(t0 + 3600, t1)
 
 
+class TestGitHubSyncResilienceAndErrors(unittest.TestCase):
+    def test_ssl_context_and_transient_retry(self) -> None:
+        import ssl
+        import urllib.error
+        from snapshot_builder import github_sync
+
+        ctx = github_sync._get_ssl_context()
+        self.assertIsInstance(ctx, ssl.SSLContext)
+
+        attempts = {"n": 0}
+
+        class _FakeResp:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+                self.headers = {"ETag": '"abc"', "Last-Modified": "Tue, 08 Dec 2026 16:30:50 GMT"}
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        def fake_urlopen(req: object, timeout: float = 0.0, context: object = None) -> _FakeResp:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise urllib.error.URLError("temporary reset")
+            return _FakeResp(b'{"ok":true}')
+
+        with (
+            mock.patch.object(github_sync.urllib.request, "urlopen", side_effect=fake_urlopen),
+            mock.patch.object(github_sync.time, "sleep", return_value=None),
+        ):
+            body, lm, etag, not_mod = github_sync._http_get_conditional("https://example.invalid/manifest.json")
+
+        self.assertEqual(attempts["n"], 2)
+        self.assertEqual(body, b'{"ok":true}')
+        self.assertEqual(etag, '"abc"')
+        self.assertFalse(not_mod)
+
+    def test_friendly_error_message_classification(self) -> None:
+        from snapshot_builder.desktop_app import _friendly_error_message
+
+        ssl_msg = _friendly_error_message(RuntimeError("<urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed>"))
+        self.assertIn("SSL certificate error", ssl_msg)
+        to_msg = _friendly_error_message(RuntimeError("<urlopen error timed out>"))
+        self.assertIn("timed out", to_msg)
+        http_msg = _friendly_error_message(RuntimeError("HTTP Error 503: Service Unavailable"))
+        self.assertIn("HTTP 503", http_msg)
+        net_msg = _friendly_error_message(RuntimeError("<urlopen error [Errno 11001] getaddrinfo failed>"))
+        self.assertIn("Could not reach GitHub", net_msg)
+
+
 if __name__ == "__main__":
     unittest.main()
