@@ -9,6 +9,7 @@ import gzip
 import http.client
 import json
 import math
+from pathlib import Path
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import urllib.error
@@ -21,6 +22,7 @@ from .config import (
     get_blizzard_credentials,
 )
 from .db import SnapshotDB
+from .raw_archive import write_raw_snapshot_archive
 
 HttpResponse = Tuple[int, Dict[str, str], bytes]
 HttpTransport = Callable[[str, str, Dict[str, str], Optional[bytes], float], HttpResponse]
@@ -508,6 +510,7 @@ class BlizzardForeverClient:
         house_id: int,
         bypass_cache: bool = False,
         include_lots: bool = True,
+        include_raw_payloads: bool = False,
     ) -> Dict[str, Any]:
         """Fetch non-commodity and commodity endpoints for one (ruleset, house)."""
         now_ts = int(time.time())
@@ -646,7 +649,7 @@ class BlizzardForeverClient:
                     c_headers.get("etag"),
                 )
 
-        return {
+        result: Dict[str, Any] = {
             "status": "ok",
             "last_modified": lm_str,
             "snapshot_ts": snap_ts,
@@ -657,6 +660,20 @@ class BlizzardForeverClient:
             "comm_snapshot_ts": int(c_ts),
             "non_comm_snapshot_ts": int(nc_ts),
         }
+        if include_raw_payloads:
+            result["raw_non_comm_payload"] = (
+                nc_payload if isinstance(nc_payload, dict) and nc_status == 200 else {}
+            )
+            result["raw_comm_payload"] = (
+                c_payload if isinstance(c_payload, dict) and c_status == 200 else {}
+            )
+            result["non_comm_last_modified"] = str(lm_nc or "")
+            result["comm_last_modified"] = str(lm_c or "")
+            result["ruleset_id"] = int(ruleset_id)
+            result["house_id"] = int(house_id)
+            result["region"] = self.region
+            result["namespace"] = self.namespace
+        return result
 
 
 def discover_blizzard_houses(
@@ -694,6 +711,7 @@ def poll_blizzard(
     transport: Optional[HttpTransport] = None,
     force: bool = False,
     include_lots: bool = True,
+    raw_archive_dir: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """Poll configured WoW: Forever Blizzard auction houses.
 
@@ -748,7 +766,11 @@ def poll_blizzard(
 
     for rid, hid, econ_key in targets:
         res = client.fetch_house_snapshot(
-            rid, hid, bypass_cache=force, include_lots=include_lots
+            rid,
+            hid,
+            bypass_cache=force,
+            include_lots=include_lots,
+            include_raw_payloads=bool(raw_archive_dir),
         )
         st = res["status"]
         if st == "not_modified":
@@ -768,7 +790,7 @@ def poll_blizzard(
         if not res["items"]:
             continue
 
-        economies[econ_key] = {
+        econ_entry: Dict[str, Any] = {
             "snapshot_ts": int(res["snapshot_ts"]),
             "source": "blizzard",
             "items": res["items"],
@@ -778,6 +800,25 @@ def poll_blizzard(
             "comm_snapshot_ts": int(res.get("comm_snapshot_ts", res["snapshot_ts"])),
             "non_comm_snapshot_ts": int(res.get("non_comm_snapshot_ts", res["snapshot_ts"])),
         }
+        if raw_archive_dir:
+            try:
+                saved_path = write_raw_snapshot_archive(
+                    raw_archive_dir,
+                    economy_key=econ_key,
+                    region=str(res.get("region", client.region)),
+                    namespace=str(res.get("namespace", client.namespace)),
+                    ruleset_id=int(res.get("ruleset_id", rid)),
+                    house_id=int(res.get("house_id", hid)),
+                    snapshot_ts=int(res["snapshot_ts"]),
+                    non_comm_payload=res.get("raw_non_comm_payload") or {},
+                    comm_payload=res.get("raw_comm_payload") or {},
+                    non_comm_last_modified=str(res.get("non_comm_last_modified", "")),
+                    comm_last_modified=str(res.get("comm_last_modified", "")),
+                )
+                econ_entry["raw_archive_path"] = str(saved_path)
+            except (OSError, ValueError) as exc:
+                econ_entry["raw_archive_error"] = f"{type(exc).__name__}: {exc}"
+        economies[econ_key] = econ_entry
 
     if not economies and not_modified_count > 0:
         return {

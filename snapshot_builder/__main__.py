@@ -611,11 +611,16 @@ def run_sync(args: argparse.Namespace) -> int:
         with SnapshotDB(cfg.db_path) as db:
             velocity_rebuilt_economies = set()
             try:
+                raw_archive_dir = getattr(args, "raw_archive_dir", None)
+                poll_kwargs: Dict[str, Any] = {}
+                if raw_archive_dir:
+                    poll_kwargs["raw_archive_dir"] = raw_archive_dir
                 blizz = poll_blizzard(
                     db=db,
                     region=cfg.blizzard_region,
                     house_map=cfg.blizzard_house_map,
                     force=bool(args.force),
+                    **poll_kwargs,
                 )
             except (
                 urllib.error.URLError,
@@ -659,6 +664,14 @@ def run_sync(args: argparse.Namespace) -> int:
                     print(msg)
                 else:
                     for econ, snap in sorted(blizz["economies"].items()):
+                        if snap.get("raw_archive_path"):
+                            ra_msg = f"[raw-archive] {econ}: saved {snap['raw_archive_path']}"
+                            _log_info(ra_msg)
+                            print(ra_msg)
+                        elif snap.get("raw_archive_error"):
+                            ra_warn = f"[raw-archive] {econ}: warning: {snap['raw_archive_error']}"
+                            _log_info(ra_warn)
+                            print(ra_warn, file=sys.stderr)
                         upd_c = bool(snap.get("updated_commodities", True))
                         upd_nc = bool(snap.get("updated_non_commodities", True))
                         half_skew = upd_c != upd_nc
@@ -1466,6 +1479,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--db", default=None, help="Override SQLite DB path")
     p_sync.add_argument("--out-dir", default=None, help="Override MerchantMaster_Snapshots dir")
     p_sync.add_argument("--log-file", default=None, help="Override rotating sync.log path")
+    p_sync.add_argument(
+        "--raw-archive-dir",
+        default=None,
+        help="Optional directory to write raw hourly Blizzard JSON snapshots for external backup",
+    )
     p_sync.add_argument("--force", action="store_true", help="Re-ingest even if snapshot_ts already synced")
     p_sync.add_argument("--no-export", action="store_true", help="Skip generating SnapshotData.lua")
     p_sync.set_defaults(func=run_sync)
