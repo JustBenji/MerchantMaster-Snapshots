@@ -26,7 +26,7 @@ HttpResponse = Tuple[int, Dict[str, str], bytes]
 HttpTransport = Callable[[str, str, Dict[str, str], Optional[bytes], float], HttpResponse]
 
 MAX_DEPTH_TIERS = 6
-RawLot = Tuple[int, int, int, int, str]  # (auction_id, item_id, unit_price, qty, time_left)
+RawLot = Tuple[int, int, int, int, str, int]  # (auction_id, item_id, unit_price, qty, time_left, is_commodity)
 
 
 def _default_transport(
@@ -117,6 +117,7 @@ def _parse_blizzard_auctions(
 ) -> Tuple[List[Dict[str, Any]], List[RawLot]]:
     """Single-pass aggregation and raw lot extraction over Blizzard auction lists."""
     lots_by_item: Dict[int, List[Tuple[int, int]]] = {}
+    comm_item_ids: Set[int] = set()
     raw_lots: List[RawLot] = []
 
     if non_comm_auctions:
@@ -148,7 +149,7 @@ def _parse_blizzard_auctions(
                         time_left = raw_tl
                     else:
                         time_left = str(raw_tl or "").strip().upper()
-                    raw_lots.append((auction_id, item_id, unit_price, qty, time_left))
+                    raw_lots.append((auction_id, item_id, unit_price, qty, time_left, 0))
 
     if comm_auctions:
         for a in comm_auctions:
@@ -164,6 +165,7 @@ def _parse_blizzard_auctions(
             unit_price = int(a.get("unit_price", 0) or 0)
             if unit_price <= 0:
                 continue
+            comm_item_ids.add(item_id)
             if include_items:
                 bucket = lots_by_item.get(item_id)
                 if bucket is None:
@@ -178,7 +180,7 @@ def _parse_blizzard_auctions(
                         time_left = raw_tl
                     else:
                         time_left = str(raw_tl or "").strip().upper()
-                    raw_lots.append((auction_id, item_id, unit_price, qty, time_left))
+                    raw_lots.append((auction_id, item_id, unit_price, qty, time_left, 1))
 
     if not include_items:
         return [], raw_lots
@@ -230,6 +232,7 @@ def _parse_blizzard_auctions(
                 "qty": total_qty,
                 "num_auctions": len(lots),
                 "depth_tiers": depth_tiers,
+                "is_commodity": 1 if item_id in comm_item_ids else 0,
             }
         )
 
@@ -240,7 +243,7 @@ def extract_blizzard_lots(
     non_comm_auctions: Optional[List[Dict[str, Any]]] = None,
     comm_auctions: Optional[List[Dict[str, Any]]] = None,
 ) -> List[RawLot]:
-    """Extract active raw lots as (auction_id, item_id, unit_price, qty, time_left)."""
+    """Extract active raw lots as (auction_id, item_id, unit_price, qty, time_left, is_commodity)."""
     _, lots = _parse_blizzard_auctions(
         non_comm_auctions, comm_auctions, include_items=False, include_lots=True
     )
@@ -528,6 +531,9 @@ class BlizzardForeverClient:
             nc_status, nc_headers, nc_payload = f_nc.result()
             c_status, c_headers, c_payload = f_c.result()
 
+        updated_non_commodities = (nc_status == 200)
+        updated_commodities = (c_status == 200)
+
         if (nc_status == 304 and c_status in (304, 404)) or (
             c_status == 304 and nc_status == 404
         ):
@@ -551,6 +557,19 @@ class BlizzardForeverClient:
 
         # If one half refreshed while the other returned 304, re-fetch the 304
         # half uncached so we always aggregate a complete house snapshot.
+        def _refetch_changed(
+            resp_headers: Dict[str, str], req_headers: Dict[str, str]
+        ) -> bool:
+            new_lm = resp_headers.get("last-modified")
+            new_etag = resp_headers.get("etag")
+            old_lm = req_headers.get("If-Modified-Since")
+            old_etag = req_headers.get("If-None-Match")
+            if old_lm and new_lm and new_lm != old_lm:
+                return True
+            if old_etag and new_etag and new_etag != old_etag:
+                return True
+            return False
+
         if nc_status == 304 and c_status == 200:
             nc_uncached_headers = self._build_auth_headers(
                 token, nc_url, use_cache=False, bypass_cache=True
@@ -558,6 +577,8 @@ class BlizzardForeverClient:
             nc_status, nc_headers, nc_payload = self._http_get_decoded(
                 nc_path, nc_url, nc_uncached_headers
             )
+            if nc_status == 200 and _refetch_changed(nc_headers, nc_req_headers):
+                updated_non_commodities = True
         elif c_status == 304 and nc_status == 200:
             c_uncached_headers = self._build_auth_headers(
                 token, c_url, use_cache=False, bypass_cache=True
@@ -565,6 +586,8 @@ class BlizzardForeverClient:
             c_status, c_headers, c_payload = self._http_get_decoded(
                 c_path, c_url, c_uncached_headers
             )
+            if c_status == 200 and _refetch_changed(c_headers, c_req_headers):
+                updated_commodities = True
 
         non_comm = (
             nc_payload.get("auctions", [])
@@ -579,10 +602,28 @@ class BlizzardForeverClient:
 
         lm_nc = nc_headers.get("last-modified")
         lm_c = c_headers.get("last-modified")
-        lm_str = lm_nc or lm_c or ""
+        lm_str = (
+            (lm_nc if updated_non_commodities and lm_nc else None)
+            or (lm_c if updated_commodities and lm_c else None)
+            or lm_nc
+            or lm_c
+            or ""
+        )
+        raw_nc_ts = _parse_last_modified(lm_nc, 0)
+        raw_c_ts = _parse_last_modified(lm_c, 0)
+        nc_ts = (
+            raw_nc_ts
+            or _parse_last_modified(nc_req_headers.get("If-Modified-Since"), 0)
+            or now_ts
+        )
+        c_ts = (
+            raw_c_ts
+            or _parse_last_modified(c_req_headers.get("If-Modified-Since"), 0)
+            or now_ts
+        )
         snap_ts = max(
-            _parse_last_modified(lm_nc, 0),
-            _parse_last_modified(lm_c, 0),
+            raw_nc_ts if nc_status == 200 else 0,
+            raw_c_ts if c_status == 200 else 0,
         ) or now_ts
 
         items, lots = _parse_blizzard_auctions(
@@ -592,13 +633,13 @@ class BlizzardForeverClient:
         # Commit HTTP cache only after BOTH endpoints succeeded, decoded cleanly,
         # and aggregated valid items so partial/corrupt responses never poison cache.
         if self._db is not None and items:
-            if nc_status == 200:
+            if nc_status == 200 and updated_non_commodities:
                 self._db.set_http_cache(
                     nc_url,
                     nc_headers.get("last-modified"),
                     nc_headers.get("etag"),
                 )
-            if c_status == 200:
+            if c_status == 200 and updated_commodities:
                 self._db.set_http_cache(
                     c_url,
                     c_headers.get("last-modified"),
@@ -611,6 +652,10 @@ class BlizzardForeverClient:
             "snapshot_ts": snap_ts,
             "items": items,
             "lots": lots,
+            "updated_commodities": updated_commodities,
+            "updated_non_commodities": updated_non_commodities,
+            "comm_snapshot_ts": int(c_ts),
+            "non_comm_snapshot_ts": int(nc_ts),
         }
 
 
@@ -712,7 +757,10 @@ def poll_blizzard(
         if st != "ok":
             continue
 
-        pool_key = (hid, res["last_modified"] or str(res["snapshot_ts"]))
+        pool_key = (
+            hid,
+            f"{res.get('non_comm_snapshot_ts', 0)}:{res.get('comm_snapshot_ts', 0)}:{res['last_modified'] or res['snapshot_ts']}",
+        )
         if pool_key in seen_pools:
             continue
         seen_pools.add(pool_key)
@@ -725,6 +773,10 @@ def poll_blizzard(
             "source": "blizzard",
             "items": res["items"],
             "lots": res.get("lots", []),
+            "updated_commodities": bool(res.get("updated_commodities", True)),
+            "updated_non_commodities": bool(res.get("updated_non_commodities", True)),
+            "comm_snapshot_ts": int(res.get("comm_snapshot_ts", res["snapshot_ts"])),
+            "non_comm_snapshot_ts": int(res.get("non_comm_snapshot_ts", res["snapshot_ts"])),
         }
 
     if not economies and not_modified_count > 0:

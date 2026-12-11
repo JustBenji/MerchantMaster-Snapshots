@@ -95,8 +95,9 @@ class TestConsoleSystemMeta(unittest.TestCase):
                     "URLError: sample timeout",
                 )
                 telem = db.get_system_telemetry()
-                self.assertEqual(len(telem["tables"]), 12)
+                self.assertEqual(len(telem["tables"]), 13)
                 by_name = {t["name"]: t for t in telem["tables"]}
+                self.assertIn("item_first_seen", by_name)
                 self.assertNotIn("region_sales", by_name)
                 self.assertEqual(by_name["snapshots"]["rows"], 1)
                 self.assertEqual(by_name["snapshots"]["cols"], 12)
@@ -185,7 +186,7 @@ assert(s.v == 1 and s.credsSet == true, "credsSet must be true")
 assert(s.sourceMode == "blizzard", "sourceMode must be blizzard")
 assert(s.includeTsm == nil and s.tsmRuns == nil and s.regsaleRuns == nil, "legacy TSM fields must not be emitted")
 assert(s.logPolls == 1 and s.log304 == 1 and s.logExports == 1, "log counters mismatch")
-assert(type(s.tables) == "table" and #s.tables == 12, "expected 12 SQLite tables")
+assert(type(s.tables) == "table" and #s.tables == 13, "expected 13 SQLite tables")
 assert(s.exportBytes == tonumber(arg[3]), "exportBytes exact match failed: " .. tostring(s.exportBytes))
 print("LUA51_SYSTEM_OK")
 """,

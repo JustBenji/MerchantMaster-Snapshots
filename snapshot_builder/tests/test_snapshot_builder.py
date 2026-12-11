@@ -208,8 +208,10 @@ class TestBlizzardPoller(unittest.TestCase):
         lots = extract_blizzard_lots(non_comm, comm)
         lot_by_id = {lot[0]: lot for lot in lots}
         self.assertNotIn(111, lot_by_id)  # bid-only excluded
-        self.assertEqual(lot_by_id[101], (101, 13468, 100, 5, "LONG"))
-        self.assertEqual(lot_by_id[201], (201, 14047, 400, 10, "LONG"))
+        self.assertEqual(lot_by_id[101], (101, 13468, 100, 5, "LONG", 0))
+        self.assertEqual(lot_by_id[201], (201, 14047, 400, 10, "LONG", 1))
+        self.assertEqual(agg[13468]["is_commodity"], 0)
+        self.assertEqual(agg[14047]["is_commodity"], 1)
         self.assertEqual(len(lots), 13)
 
     def test_poll_blizzard_force_bypasses_http_cache(self) -> None:
@@ -799,38 +801,40 @@ class TestVelocityAndDepth(unittest.TestCase):
                 }
                 self.assertEqual(obs_rows[100]["raw_vanished"], 7)
                 self.assertEqual(obs_rows[100]["floor_dir"], 1)
-                self.assertAlmostEqual(obs_rows[100]["weighted_sold"], 7.0)
+                self.assertAlmostEqual(obs_rows[100]["weighted_sold"], 6.8)
 
                 self.assertEqual(obs_rows[200]["raw_vanished"], 10)
                 self.assertEqual(obs_rows[200]["floor_dir"], 0)
-                self.assertAlmostEqual(obs_rows[200]["weighted_sold"], 5.5)
+                self.assertAlmostEqual(obs_rows[200]["weighted_sold"], 6.5)
 
                 self.assertEqual(obs_rows[300]["raw_vanished"], 10)
                 self.assertEqual(obs_rows[300]["floor_dir"], -1)
-                self.assertAlmostEqual(obs_rows[300]["weighted_sold"], 2.0)
+                self.assertAlmostEqual(obs_rows[300]["weighted_sold"], 3.5)
 
                 self.assertEqual(obs_rows[400]["raw_vanished"], 2)
                 self.assertEqual(obs_rows[400]["floor_dir"], 1)
-                self.assertAlmostEqual(obs_rows[400]["weighted_sold"], 2.0)
+                self.assertAlmostEqual(obs_rows[400]["weighted_sold"], 1.9)
 
                 # Check 7d item_velocity after 1h observation (total_hours=1.0 -> *24)
                 v100 = db.get_item_velocity("Normal-Horde", 100)
-                self.assertEqual(v100["est_daily_x1000"], 168000)  # 7.0 * 24 * 1000
+                self.assertEqual(v100["est_daily_x1000"], 163200)  # 6.8 * 24 * 1000
                 self.assertEqual(v100["obs_hours"], 1)
-                self.assertEqual(v100["confidence"], 1)
+                self.assertEqual(v100["confidence"], 0)
                 self.assertEqual(v100["raw_7d"], 7)
 
                 v200 = db.get_item_velocity("Normal-Horde", 200)
-                self.assertEqual(v200["est_daily_x1000"], 132000)  # 5.5 * 24 * 1000
+                self.assertEqual(v200["est_daily_x1000"], 156000)  # 6.5 * 24 * 1000
                 v300 = db.get_item_velocity("Normal-Horde", 300)
-                self.assertEqual(v300["est_daily_x1000"], 48000)   # 2.0 * 24 * 1000
+                self.assertEqual(v300["est_daily_x1000"], 84000)   # 3.5 * 24 * 1000
+                v400 = db.get_item_velocity("Normal-Horde", 400)
+                self.assertEqual(v400["est_daily_x1000"], 45600)   # 1.9 * 24 * 1000
 
                 # 3) Duplicate / older timestamp must not touch velocity_obs or prev_blizzard_lots
                 r_dup = db.record_blizzard_lots("Normal-Horde", t1, [])
                 self.assertEqual(r_dup["status"], "unchanged")
                 self.assertEqual(r_dup["lots_stored"], 5)
 
-                # 4) Snapshot at t1 + 0.5h (dt_hours = 0.5 -> MEDIUM lot 40 IS eligible!)
+                # 4) Snapshot at t1 + 0.5h (dt_hours = 0.5 -> fresh MEDIUM lot 40 IS eligible!)
                 t2 = t1 + 1800
                 lots_t2 = [
                     (2, 100, 150, 7, "LONG"),
@@ -838,18 +842,18 @@ class TestVelocityAndDepth(unittest.TestCase):
                     (21, 300, 500, 5, "LONG"),
                     (22, 300, 400, 8, "VERY_LONG"),
                     # Lot 40 (item 500, MEDIUM, qty=6) vanished!
-                    (41, 500, 300, 2, "LONG"),  # flat floor 300 -> weight 0.55
+                    (41, 500, 300, 2, "LONG"),  # net supply drop at 300 -> 6 * 0.95 = 5.7
                 ]
                 r2 = db.record_blizzard_lots("Normal-Horde", t2, lots_t2)
                 self.assertEqual(r2["status"], "diffed")
                 self.assertEqual(r2["obs_items"], 1)
                 self.assertEqual(r2["obs_hours"], 2)  # total_hours = 1.0 + 0.5 = 1.5
                 v500 = db.get_item_velocity("Normal-Horde", 500)
-                # weighted_sold = 6 * 0.55 = 3.3; est_daily = (3.3 / 1.5) * 24 = 52.8 -> 52800
-                self.assertEqual(v500["est_daily_x1000"], 52800)
+                # weighted_sold = 6 * 0.95 = 5.7; est_daily = (5.7 / 1.5) * 24 = 91.2 -> 91200
+                self.assertEqual(v500["est_daily_x1000"], 91200)
                 self.assertEqual(v500["raw_7d"], 6)
-                # Item 100 now divides by total_hours = 1.5 -> (7.0 / 1.5) * 24 = 112.0 -> 112000
-                self.assertEqual(db.get_item_velocity("Normal-Horde", 100)["est_daily_x1000"], 112000)
+                # Item 100 now divides by total_hours = 1.5 -> (6.8 / 1.5) * 24 = 108.8 -> 108800
+                self.assertEqual(db.get_item_velocity("Normal-Horde", 100)["est_daily_x1000"], 108800)
 
                 # 5) Long PC-off gap (dt_hours = 8.0 > 6.0): replaces prev_blizzard_lots, zero new obs!
                 t3 = t2 + 8 * 3600
@@ -913,7 +917,7 @@ class TestVelocityAndDepth(unittest.TestCase):
                 db.rebuild_velocity("Normal-Horde", now_ts=base_ts + 11 * 3600)
                 v12 = db.get_item_velocity("Normal-Horde", 13468)
                 self.assertEqual(v12["obs_hours"], 12)
-                self.assertEqual(v12["confidence"], 2)
+                self.assertEqual(v12["confidence"], 1)
                 self.assertEqual(v12["raw_7d"], 24)
                 # (12 * 1.1 / 12.0) * 24 = 26.4 -> 26400
                 self.assertEqual(v12["est_daily_x1000"], 26400)
@@ -955,7 +959,7 @@ class TestVelocityAndDepth(unittest.TestCase):
                 db.rebuild_velocity("Normal-Horde", now_ts=now_48)
                 v48 = db.get_item_velocity("Normal-Horde", 13468)
                 self.assertEqual(v48["obs_hours"], 48)
-                self.assertEqual(v48["confidence"], 3)
+                self.assertEqual(v48["confidence"], 2)
                 # 12*2 + 36*1 = 60 (10d old & 35d old excluded!)
                 self.assertEqual(v48["raw_7d"], 60)
                 # sum_weighted = 12*1.1 + 36*1.0 = 49.2; (49.2 / 48.0) * 24 = 24.6 -> 24600
@@ -967,6 +971,23 @@ class TestVelocityAndDepth(unittest.TestCase):
                     "SELECT COUNT(*) AS c FROM velocity_obs WHERE economy_key = 'Normal-Horde'"
                 ).fetchone()["c"]
                 self.assertEqual(remaining, 49)  # 48 recent + 1 (10d old)
+
+                # Add 24 more hourly obs (total 72h in 7d) -> confidence=3
+                with db.conn:
+                    for h in range(48, 72):
+                        db.conn.execute(
+                            """
+                            INSERT INTO velocity_obs (
+                                economy_key, item_id, ts, dt_hours,
+                                raw_vanished, weighted_sold, floor_dir
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            ("Normal-Horde", 13468, base_ts + h * 3600, 1.0, 1, 1.0, 1),
+                        )
+                db.rebuild_velocity("Normal-Horde", now_ts=base_ts + 71 * 3600)
+                v72 = db.get_item_velocity("Normal-Horde", 13468)
+                self.assertEqual(v72["obs_hours"], 72)
+                self.assertEqual(v72["confidence"], 3)
 
     def test_depth_upsert_and_replace_economy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1059,10 +1080,10 @@ class TestVelocityAndDepth(unittest.TestCase):
                         (t1,),
                     ).fetchall()
                 }
-                # Cancel-repost noise cap: 20 * 0.05 = 1.0 (NOT 20 * 0.20 = 4.0)
+                # Deep >=5% cancel-repost crash (-10%): 20 * 0.15 = 3.0
                 self.assertEqual(obs_t1[700]["raw_vanished"], 20)
                 self.assertEqual(obs_t1[700]["floor_dir"], -1)
-                self.assertAlmostEqual(obs_t1[700]["weighted_sold"], 1.0)
+                self.assertAlmostEqual(obs_t1[700]["weighted_sold"], 3.0)
 
                 # Green Lens 10504: lot 101 (undercut-reposted, not thinned) = 0.20,
                 # lot 107 (56500c tier thinned 7 -> 6) = 0.85 -> total 1.05
@@ -1509,17 +1530,25 @@ assert(depth[55555][2].price == 1073741824 + 13345 and depth[55555][2].qty == 2)
 
 local vel = {}
 for rec in string.gmatch(byTag["VELOCITY"], "[^;]+") do
-    local id, ed, oh, cf, r7 = string.match(rec, "^(%d+):([^,]+),([^,]+),([^,]+),([^,]+)$")
+    local id, ed, oh, cf, r7, e24, dh, fl = string.match(rec, "^(%d+):([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^,]+)$")
     assert(id, "bad VELOCITY rec: " .. rec)
+    -- Verify legacy unanchored 4-capture match still extracts f1..f4 cleanly
+    local lid, led, loh, lcf, lr7 = string.match(rec, "^(%d+):([^,]*),([^,]*),([^,]*),([^,%s]*)")
+    assert(lid == id and led == ed and loh == oh and lcf == cf and lr7 == r7, "legacy 4-field capture failed")
     vel[tonumber(id)] = {
         estDailyX1000 = decodeB32(ed),
         obsHours = decodeB32(oh),
         confidence = decodeB32(cf),
         raw7d = decodeB32(r7),
+        est24hX1000 = decodeB32(e24),
+        denomHoursX10 = decodeB32(dh),
+        flags = decodeB32(fl),
     }
 end
-assert(vel[13468].estDailyX1000 == 72000 and vel[13468].obsHours == 1 and vel[13468].confidence == 1 and vel[13468].raw7d == 3)
-assert(vel[55555].estDailyX1000 == 24000 and vel[55555].obsHours == 1 and vel[55555].confidence == 1 and vel[55555].raw7d == 1)
+assert(vel[13468].estDailyX1000 == 72000 and vel[13468].obsHours == 1 and vel[13468].confidence == 0 and vel[13468].raw7d == 3)
+assert(vel[13468].denomHoursX10 == 10 and vel[13468].flags == 1)
+assert(vel[55555].estDailyX1000 == 24000 and vel[55555].obsHours == 1 and vel[55555].confidence == 0 and vel[55555].raw7d == 1)
+assert(meta.velocityTotalHoursX10 == 10 and meta.velocityTruncated == false)
 print("LUA51_DEPTH_VELOCITY_OK")
 """,
                     encoding="utf-8",
@@ -2574,7 +2603,7 @@ class TestSchedulerAndCLI(unittest.TestCase):
             self.assertIn("Order-Book Depth (top 3 tiers", out)
             self.assertIn("Tier 1: 83191c (8g 31s 91c) x 2", out)
             self.assertIn("Tier 3: 90000c (9g 00s 00c) x 5", out)
-            self.assertIn("Sales Velocity (7d rolling): estDailySold=72.000/day | raw7d=3 | obsHours=1 | confidence=1/3", out)
+            self.assertIn("Sales Velocity (7d rolling): estDailySold=72.000/day | raw7d=3 | obsHours=1 | confidence=0/3", out)
 
     def test_noop_sync_skips_rebuild_and_export_on_http_304(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2978,6 +3007,882 @@ class TestSchedulerAndCLI(unittest.TestCase):
                 self.assertIn("250350:", tight_h7)
                 self.assertNotIn("13468:", tight_h7)
                 self.assertNotIn("1728:", tight_h7)
+
+
+class TestSalesPerDayV2(unittest.TestCase):
+    def test_partial_stack_shrinks_short_and_medium_unconditional_100pct(self) -> None:
+        t0 = 1_796_100_000
+        t1 = t0 + 3600
+        with tempfile.TemporaryDirectory() as tmp:
+            with SnapshotDB(Path(tmp) / "v2_shrink.sqlite3") as db:
+                db.record_blizzard_lots(
+                    "Normal-Horde",
+                    t0,
+                    [
+                        (1, 274274, 28000, 10, "SHORT", 1),
+                        (2, 274273, 30000, 12, "MEDIUM", 1),
+                    ],
+                )
+                r1 = db.record_blizzard_lots(
+                    "Normal-Horde",
+                    t1,
+                    [
+                        (1, 274274, 28000, 4, "SHORT", 1),   # shrunk by 6 -> 6.0 sold!
+                        (2, 274273, 30000, 5, "MEDIUM", 1),  # shrunk by 7 -> 7.0 sold!
+                    ],
+                )
+                self.assertEqual(r1["status"], "diffed")
+                obs = {
+                    int(r["item_id"]): dict(r)
+                    for r in db.conn.execute(
+                        "SELECT * FROM velocity_obs WHERE economy_key = 'Normal-Horde' AND ts = ?",
+                        (t1,),
+                    ).fetchall()
+                }
+                self.assertEqual(obs[274274]["raw_vanished"], 6)
+                self.assertAlmostEqual(obs[274274]["weighted_sold"], 6.0)
+                self.assertEqual(obs[274273]["raw_vanished"], 7)
+                self.assertAlmostEqual(obs[274273]["weighted_sold"], 7.0)
+
+    def test_async_304_skew_preserves_stale_half_bounds_and_no_double_hours(self) -> None:
+        t0 = 1_796_200_000
+        t1_nc = t0 + 3600
+        t1_c = t1_nc + 600  # 10m later (< 0.25h from t1_nc, but 1.1667h from t0!)
+        with tempfile.TemporaryDirectory() as tmp:
+            with SnapshotDB(Path(tmp) / "v2_skew.sqlite3") as db:
+                # Seed unified snapshot with 1 non-comm lot and 1 comm MEDIUM lot
+                db.record_blizzard_lots(
+                    "Normal-Horde",
+                    t0,
+                    [
+                        (10, 50001, 50000, 1, "LONG", 0),
+                        (20, 274274, 28000, 10, "LONG", 1),
+                    ],
+                )
+                # Poll 1: only /auctions refreshed at t1_nc; /commodities returned 304
+                r_nc = db.record_blizzard_lots(
+                    "Normal-Horde",
+                    t1_nc,
+                    [
+                        (11, 50001, 55000, 1, "LONG", 0),   # non-comm lot 10 sold
+                        (20, 274274, 28000, 10, "LONG", 1),  # re-fetched stale 304 comm half
+                    ],
+                    updated_commodities=False,
+                    updated_non_commodities=True,
+                    comm_snapshot_ts=t0,
+                    non_comm_snapshot_ts=t1_nc,
+                )
+                self.assertEqual(r_nc["status"], "diffed")
+                # Stale 304 commodity lot 20 MUST retain its original ts=t0 and bounds!
+                row_20 = db.conn.execute(
+                    "SELECT ts, min_expiry_ts, max_expiry_ts FROM prev_blizzard_lots WHERE auction_id = 20"
+                ).fetchone()
+                self.assertEqual(int(row_20["ts"]), t0)
+                self.assertEqual(int(row_20["min_expiry_ts"]), t0 + 7200)
+
+                # Poll 2 (10m later): only /commodities refreshed at t1_c; /auctions returned 304
+                r_c = db.record_blizzard_lots(
+                    "Normal-Horde",
+                    t1_c,
+                    [
+                        (11, 50001, 55000, 1, "LONG", 0),   # re-fetched stale 304 non-comm half
+                        (21, 274274, 29000, 5, "LONG", 1),  # comm lot 20 sold!
+                    ],
+                    updated_commodities=True,
+                    updated_non_commodities=False,
+                    comm_snapshot_ts=t1_c,
+                    non_comm_snapshot_ts=t1_nc,
+                )
+                # MUST diff cleanly (dt = 1.1667h from t0), NOT gap_skipped by 10m!
+                self.assertEqual(r_c["status"], "diffed")
+                self.assertEqual(r_c["obs_items"], 1)
+                # Total elapsed economy hours in velocity_windows MUST equal exact 1.1667h (no 2x double count!)
+                total_h = db.get_velocity_total_hours("Normal-Horde", now_ts=t1_c)
+                self.assertAlmostEqual(total_h, (t1_c - t0) / 3600.0, places=4)
+                # Non-comm lot 11 MUST retain ts=t1_nc untouched
+                row_11 = db.conn.execute(
+                    "SELECT ts FROM prev_blizzard_lots WHERE auction_id = 11"
+                ).fetchone()
+                self.assertEqual(int(row_11["ts"]), t1_nc)
+
+                # Poll 3 (next hour): both halves refresh 2s apart (same hourly poll jitter)
+                # -> MUST align onto one velocity_windows entry at t2 and converge both halves!
+                t2_nc = t1_nc + 3600
+                t2_c = t2_nc + 2
+                r_both = db.record_blizzard_lots(
+                    "Normal-Horde",
+                    t2_c,
+                    [
+                        (12, 50001, 56000, 1, "LONG", 0),
+                        (22, 274274, 29500, 5, "LONG", 1),
+                    ],
+                    updated_commodities=True,
+                    updated_non_commodities=True,
+                    comm_snapshot_ts=t2_c,
+                    non_comm_snapshot_ts=t2_nc,
+                )
+                self.assertEqual(r_both["status"], "diffed")
+                win_rows_t2 = db.conn.execute(
+                    "SELECT ts FROM velocity_windows WHERE economy_key = 'Normal-Horde' AND ts >= ?",
+                    (t2_nc,),
+                ).fetchall()
+                self.assertEqual([int(r[0]) for r in win_rows_t2], [t2_c])
+                self.assertAlmostEqual(
+                    db.get_velocity_total_hours("Normal-Horde", now_ts=t2_c),
+                    (t2_c - t0) / 3600.0,
+                    places=4,
+                )
+
+            # Out-of-order split-half arrival: /commodities arrives at c_ts = t0 + 3602 first,
+            # then /auctions arrives later with earlier timestamp nc_ts = t0 + 3600 < c_ts.
+            # Successor (t0 + 3602) dt_hours MUST shrink to 2/3600h in velocity_windows & velocity_obs.
+            with SnapshotDB(Path(tmp) / "v2_skew_ooo.sqlite3") as db:
+                t_ooo = 1_796_250_000
+                c_ts_ooo = t_ooo + 3602
+                nc_ts_ooo = t_ooo + 3600
+                db.record_blizzard_lots(
+                    "Normal-Horde",
+                    t_ooo,
+                    [
+                        (10, 50001, 50000, 1, "LONG", 0),
+                        (20, 274274, 28000, 10, "LONG", 1),
+                    ],
+                )
+                r_c_first = db.record_blizzard_lots(
+                    "Normal-Horde",
+                    c_ts_ooo,
+                    [
+                        (10, 50001, 50000, 1, "LONG", 0),
+                        (21, 274274, 29000, 5, "LONG", 1),
+                    ],
+                    updated_commodities=True,
+                    updated_non_commodities=False,
+                    comm_snapshot_ts=c_ts_ooo,
+                    non_comm_snapshot_ts=t_ooo,
+                )
+                self.assertEqual(r_c_first["status"], "diffed")
+                r_nc_second = db.record_blizzard_lots(
+                    "Normal-Horde",
+                    nc_ts_ooo,
+                    [
+                        (11, 50001, 55000, 1, "LONG", 0),
+                        (21, 274274, 29000, 5, "LONG", 1),
+                    ],
+                    updated_commodities=False,
+                    updated_non_commodities=True,
+                    comm_snapshot_ts=c_ts_ooo,
+                    non_comm_snapshot_ts=nc_ts_ooo,
+                )
+                self.assertEqual(r_nc_second["status"], "diffed")
+                succ_win = db.conn.execute(
+                    "SELECT dt_hours FROM velocity_windows WHERE economy_key = 'Normal-Horde' AND ts = ?",
+                    (c_ts_ooo,),
+                ).fetchone()
+                succ_obs = db.conn.execute(
+                    "SELECT dt_hours FROM velocity_obs WHERE economy_key = 'Normal-Horde' AND item_id = 274274 AND ts = ?",
+                    (c_ts_ooo,),
+                ).fetchone()
+                self.assertAlmostEqual(float(succ_win["dt_hours"]), 2.0 / 3600.0, places=6)
+                self.assertAlmostEqual(float(succ_obs["dt_hours"]), 2.0 / 3600.0, places=6)
+                self.assertAlmostEqual(
+                    db.get_velocity_total_hours("Normal-Horde", now_ts=c_ts_ooo),
+                    (c_ts_ooo - t_ooo) / 3600.0,
+                    places=6,
+                )
+
+        # Also verify poll_blizzard propagates per-half updated_* flags and timestamps on partial 304
+        lm_old = "Sat, 21 Nov 2026 23:00:00 GMT"
+        lm_new = "Sun, 22 Nov 2026 00:00:00 GMT"
+
+        def partial_304_transport(method, url, headers, body, timeout):
+            if url == "https://oauth.battle.net/token":
+                return 200, {}, json.dumps({"access_token": "tok_skew", "expires_in": 3600}).encode("utf-8")
+            if "/auctions/114/commodities" in url:
+                payload = json.dumps(
+                    {"auctions": [{"id": 10, "item": {"id": 274274}, "unit_price": 28000, "quantity": 10, "time_left": "MEDIUM"}]}
+                ).encode("utf-8")
+                return 200, {"last-modified": lm_new}, payload
+            if "/auctions/114?" in url:
+                if headers.get("If-Modified-Since") == lm_old:
+                    return 304, {"last-modified": lm_old}, b""
+                payload = json.dumps(
+                    {"auctions": [{"id": 1, "item": {"id": 50001}, "buyout": 50000, "quantity": 1, "time_left": "LONG"}]}
+                ).encode("utf-8")
+                return 200, {"last-modified": lm_old}, payload
+            return 404, {}, b""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with SnapshotDB(Path(tmp) / "poll_skew.sqlite3") as db:
+                db.set_http_cache(
+                    "https://eu.api.blizzard.com/data/wow/ruleset/2/auctions/114?namespace=dynamic-forever-eu",
+                    lm_old,
+                    None,
+                )
+                with mock.patch.dict(
+                    os.environ,
+                    {"BLIZZARD_CLIENT_ID": "cid_s", "BLIZZARD_CLIENT_SECRET": "csec_s"},
+                    clear=True,
+                ):
+                    res = poll_blizzard(
+                        db=db,
+                        region="eu",
+                        house_map={(2, 114): "Normal-Horde"},
+                        transport=partial_304_transport,
+                    )
+        econ = res["economies"]["Normal-Horde"]
+        self.assertTrue(econ["updated_commodities"])
+        self.assertFalse(econ["updated_non_commodities"])
+        self.assertGreater(econ["comm_snapshot_ts"], econ["non_comm_snapshot_ts"])
+
+    def test_uncached_304_refetch_race_promotion_cache_gate_and_snap_ts(self) -> None:
+        from snapshot_builder.blizzard_poller import _parse_last_modified
+
+        lm_old = "Sat, 21 Nov 2026 23:00:00 GMT"
+        lm_new = "Sun, 22 Nov 2026 00:00:00 GMT"
+        lm_new2 = "Sun, 22 Nov 2026 00:00:05 GMT"
+        lm_old_ts = _parse_last_modified(lm_old, 0)
+        lm_new_ts = _parse_last_modified(lm_new, 0)
+        lm_new2_ts = _parse_last_modified(lm_new2, 0)
+        nc_url = "https://eu.api.blizzard.com/data/wow/ruleset/2/auctions/114?namespace=dynamic-forever-eu"
+        c_url = "https://eu.api.blizzard.com/data/wow/ruleset/2/auctions/114/commodities?namespace=dynamic-forever-eu"
+
+        # Case A: /auctions initially returns 304, then ticks to lm_new2 during uncached re-fetch
+        # -> MUST promote updated_non_commodities=True AND commit lm_new2 to http_cache!
+        def race_tick_transport(method, url, headers, body, timeout):
+            if url == "https://oauth.battle.net/token":
+                return 200, {}, json.dumps({"access_token": "tok_race", "expires_in": 3600}).encode("utf-8")
+            if "/auctions/114/commodities" in url:
+                payload = json.dumps(
+                    {"auctions": [{"id": 10, "item": {"id": 274274}, "unit_price": 28000, "quantity": 10, "time_left": "MEDIUM"}]}
+                ).encode("utf-8")
+                return 200, {"last-modified": lm_new, "etag": '"c-new"'}, payload
+            if "/auctions/114?" in url:
+                if headers.get("If-Modified-Since") == lm_old:
+                    return 304, {"last-modified": lm_old}, b""
+                payload = json.dumps(
+                    {"auctions": [{"id": 2, "item": {"id": 50001}, "buyout": 52000, "quantity": 1, "time_left": "LONG"}]}
+                ).encode("utf-8")
+                return 200, {"last-modified": lm_new2, "etag": '"nc-new"'}, payload
+            return 404, {}, b""
+
+        # Case B: /auctions initially returns 304, uncached re-fetch returns 200 with missing headers
+        # -> MUST keep updated_non_commodities=False, preserve old http_cache, and NOT inflate snap_ts to now_ts!
+        def missing_lm_refetch_transport(method, url, headers, body, timeout):
+            if url == "https://oauth.battle.net/token":
+                return 200, {}, json.dumps({"access_token": "tok_nolm", "expires_in": 3600}).encode("utf-8")
+            if "/auctions/114/commodities" in url:
+                payload = json.dumps(
+                    {"auctions": [{"id": 10, "item": {"id": 274274}, "unit_price": 28000, "quantity": 10, "time_left": "MEDIUM"}]}
+                ).encode("utf-8")
+                return 200, {"last-modified": lm_new, "etag": '"c-new"'}, payload
+            if "/auctions/114?" in url:
+                if headers.get("If-Modified-Since") == lm_old:
+                    return 304, {"last-modified": lm_old}, b""
+                payload = json.dumps(
+                    {"auctions": [{"id": 1, "item": {"id": 50001}, "buyout": 50000, "quantity": 1, "time_left": "LONG"}]}
+                ).encode("utf-8")
+                return 200, {}, payload
+            return 404, {}, b""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with SnapshotDB(Path(tmp) / "race.sqlite3") as db:
+                db.set_http_cache(nc_url, lm_old, '"nc-old"')
+                db.set_http_cache(c_url, lm_old, '"c-old"')
+                with mock.patch.dict(
+                    os.environ,
+                    {"BLIZZARD_CLIENT_ID": "cid_r", "BLIZZARD_CLIENT_SECRET": "csec_r"},
+                    clear=True,
+                ):
+                    res_a = poll_blizzard(
+                        db=db,
+                        region="eu",
+                        house_map={(2, 114): "Normal-Horde"},
+                        transport=race_tick_transport,
+                    )
+                econ_a = res_a["economies"]["Normal-Horde"]
+                self.assertTrue(econ_a["updated_non_commodities"])
+                self.assertTrue(econ_a["updated_commodities"])
+                self.assertEqual(econ_a["snapshot_ts"], lm_new2_ts)
+                self.assertEqual(econ_a["non_comm_snapshot_ts"], lm_new2_ts)
+                self.assertEqual(db.get_http_cache(nc_url)["last_modified"], lm_new2)
+                self.assertEqual(db.get_http_cache(nc_url)["etag"], '"nc-new"')
+                self.assertEqual(db.get_http_cache(c_url)["last_modified"], lm_new)
+
+            with SnapshotDB(Path(tmp) / "nolm.sqlite3") as db:
+                db.set_http_cache(nc_url, lm_old, '"nc-old"')
+                db.set_http_cache(c_url, lm_old, '"c-old"')
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {"BLIZZARD_CLIENT_ID": "cid_n", "BLIZZARD_CLIENT_SECRET": "csec_n"},
+                        clear=True,
+                    ),
+                    mock.patch(
+                        "snapshot_builder.blizzard_poller.time.time",
+                        return_value=float(lm_new_ts + 1800),
+                    ),
+                ):
+                    res_b = poll_blizzard(
+                        db=db,
+                        region="eu",
+                        house_map={(2, 114): "Normal-Horde"},
+                        transport=missing_lm_refetch_transport,
+                    )
+                econ_b = res_b["economies"]["Normal-Horde"]
+                self.assertFalse(econ_b["updated_non_commodities"])
+                self.assertTrue(econ_b["updated_commodities"])
+                self.assertEqual(econ_b["snapshot_ts"], lm_new_ts)
+                self.assertEqual(econ_b["non_comm_snapshot_ts"], lm_old_ts)
+                self.assertEqual(db.get_http_cache(nc_url)["last_modified"], lm_old)
+                self.assertEqual(db.get_http_cache(nc_url)["etag"], '"nc-old"')
+                self.assertEqual(db.get_http_cache(c_url)["last_modified"], lm_new)
+
+    def test_wall_clock_expiry_bounds_medium_lifecycle_and_migrated_zero_bounds(self) -> None:
+        t0 = 1_796_300_000
+        with tempfile.TemporaryDirectory() as tmp:
+            with SnapshotDB(Path(tmp) / "v2_expiry.sqlite3") as db:
+                # 1) Fresh 2h MEDIUM lot appears at t1 = t0 + 1h, vanishes at t2 = t1 + 1h -> expiry_factor = 1.00
+                db.record_blizzard_lots("Normal-Horde", t0, [(1, 9001, 1000, 10, "LONG", 1)])
+                t1 = t0 + 3600
+                db.record_blizzard_lots(
+                    "Normal-Horde",
+                    t1,
+                    [
+                        (1, 9001, 1000, 10, "LONG", 1),
+                        (2, 9002, 2000, 10, "MEDIUM", 1),  # fresh 2h lot: min_e=t0+7200, max_e=t1+7200
+                        (3, 9003, 3000, 10, "MEDIUM", 1),  # will survive to t2, vanish at t3
+                    ],
+                )
+                t2 = t1 + 3600
+                db.record_blizzard_lots(
+                    "Normal-Horde",
+                    t2,
+                    [
+                        (1, 9001, 1000, 10, "LONG", 1),
+                        # Lot 2 vanished at t2 == min_e -> expiry_factor=1.00, 10 * 0.95 = 9.5
+                        (3, 9003, 3000, 10, "MEDIUM", 1),  # survives to 2nd poll: max_e = t1+7200 = t2+3600
+                    ],
+                )
+                obs_t2 = db.conn.execute(
+                    "SELECT raw_vanished, weighted_sold FROM velocity_obs WHERE item_id = 9002 AND ts = ?",
+                    (t2,),
+                ).fetchone()
+                self.assertEqual(int(obs_t2["raw_vanished"]), 10)
+                self.assertAlmostEqual(float(obs_t2["weighted_sold"]), 9.5)
+
+                # 2) Lot 3 (survived 2nd MEDIUM poll) vanishes at t3 = t2 + 1h == max_e -> expiry_factor = 0.00!
+                t3 = t2 + 3600
+                db.record_blizzard_lots("Normal-Horde", t3, [(1, 9001, 1000, 10, "LONG", 1)])
+                obs_9003 = db.conn.execute(
+                    "SELECT * FROM velocity_obs WHERE item_id = 9003 AND ts = ?",
+                    (t3,),
+                ).fetchone()
+                self.assertIsNone(obs_9003)
+
+            # 3) Jittered dt_prev + dt_curr = 2.15h interpolates smoothly (0 < factor < 1)
+            with SnapshotDB(Path(tmp) / "v2_jitter.sqlite3") as db:
+                db.record_blizzard_lots("Normal-Horde", t0, [(1, 9001, 1000, 10, "LONG", 1)])
+                tj1 = t0 + int(1.05 * 3600)
+                db.record_blizzard_lots(
+                    "Normal-Horde",
+                    tj1,
+                    [
+                        (1, 9001, 1000, 10, "LONG", 1),
+                        (2, 9004, 2000, 10, "MEDIUM", 1),
+                    ],
+                )
+                tj2 = tj1 + int(1.10 * 3600)  # total 2.15h from t0
+                db.record_blizzard_lots("Normal-Horde", tj2, [(1, 9001, 1000, 10, "LONG", 1)])
+                obs_jit = db.conn.execute(
+                    "SELECT raw_vanished, weighted_sold FROM velocity_obs WHERE item_id = 9004 AND ts = ?",
+                    (tj2,),
+                ).fetchone()
+                expected_factor = (tj1 + 7200 - tj2) / float((tj1 + 7200) - (t0 + 7200))
+                self.assertTrue(0.0 < expected_factor < 1.0)
+                self.assertAlmostEqual(
+                    float(obs_jit["weighted_sold"]), 10.0 * expected_factor * 0.95, places=4
+                )
+
+            # 4) Migrated (0, 0) MEDIUM row at dt=1.0h scores 0.00 without UnboundLocalError
+            mig_path = Path(tmp) / "v1_mig_bounds.sqlite3"
+            raw_conn = sqlite3.connect(str(mig_path))
+            raw_conn.executescript(
+                f"""
+                CREATE TABLE prev_blizzard_lots (
+                    economy_key TEXT NOT NULL, auction_id INTEGER NOT NULL,
+                    item_id INTEGER NOT NULL, unit_price INTEGER NOT NULL,
+                    qty INTEGER NOT NULL, time_left TEXT NOT NULL, ts INTEGER NOT NULL,
+                    PRIMARY KEY (economy_key, auction_id)
+                );
+                INSERT INTO prev_blizzard_lots VALUES ('Normal-Horde', 50, 9005, 1000, 10, 'MEDIUM', {t0});
+                """
+            )
+            raw_conn.commit()
+            raw_conn.close()
+            with SnapshotDB(mig_path) as db:
+                row_m = db.conn.execute(
+                    "SELECT is_commodity, min_expiry_ts, max_expiry_ts FROM prev_blizzard_lots WHERE auction_id = 50"
+                ).fetchone()
+                self.assertEqual((int(row_m[0]), int(row_m[1]), int(row_m[2])), (1, 0, 0))
+                r_mig = db.record_blizzard_lots("Normal-Horde", t0 + 3600, [])
+                self.assertEqual(r_mig["status"], "diffed")
+                self.assertEqual(r_mig["obs_items"], 0)
+
+    def test_commodity_scoring_rules_ascending_netting_outlier_cap_and_single_unit(self) -> None:
+        t0 = 1_796_400_000
+        t1 = t0 + 3600
+        with tempfile.TemporaryDirectory() as tmp:
+            with SnapshotDB(Path(tmp) / "v2_comm.sqlite3") as db:
+                lots_t0 = [
+                    # Item 3001: p_surv=500, partial shrink at 500 (p_partial_max=500),
+                    # full vanish at 500 (== p_surv == p_partial_max -> 0.85) and at 800 (> p_surv -> 0.00)
+                    (1, 3001, 500, 10, "LONG", 1),  # shrinks 10 -> 6 (4.0 exact)
+                    (2, 3001, 500, 5, "LONG", 1),   # untouched survivor -> p_surv = 500
+                    (3, 3001, 500, 4, "LONG", 1),   # vanishes @ 500 == p_surv == p_part -> 4 * 0.85 = 3.4
+                    (4, 3001, 800, 10, "LONG", 1),  # vanishes @ 800 > p_surv -> 0.00
+                    # Item 3002: complete sellout (p_surv is None) with outlier cap 3 * prev_min = 3000
+                    (10, 3002, 1000, 5, "LONG", 1),  # vanishes @ 1000 <= 3000 -> 5 * 0.95 = 4.75
+                    (11, 3002, 9999, 20, "LONG", 1), # vanishes @ 9999 > 3000 -> 0.00!
+                    # Item 3003: strict ascending netting across 2 vanished front tiers:
+                    # tier 1000 (qty 10) + tier 1100 (qty 10), newly posted undercut 12 @ 980 (<5% undercut!)
+                    # At 1000: avail=12 -> overlap=10 (*0.55=5.5), net=0, used=10
+                    # At 1100: avail=2  -> overlap=2 (*0.15=0.30 since 980 <= int(1100*0.95)=1045), net=8 (*0.95=7.6)
+                    # Total = 5.5 + 0.30 + 7.6 = 13.40!
+                    (20, 3003, 1000, 10, "LONG", 1),
+                    (21, 3003, 1100, 10, "LONG", 1),
+                    (22, 3003, 1200, 5, "LONG", 1),  # untouched survivor p_surv=1200
+                    # Item 3004: single-unit commodity (qty==1, is_commodity==1)
+                    (30, 3004, 500, 1, "LONG", 1),   # vanishes @ 500 < p_surv=600 -> 1 * 0.95 = 0.95
+                    (31, 3004, 600, 1, "LONG", 1),   # untouched survivor p_surv=600
+                    (32, 3004, 900, 1, "LONG", 1),   # vanishes @ 900 > p_surv=600 -> 0.00!
+                ]
+                db.record_blizzard_lots("Normal-Horde", t0, lots_t0)
+
+                lots_t1 = [
+                    (1, 3001, 500, 6, "LONG", 1),
+                    (2, 3001, 500, 5, "LONG", 1),
+                    # Item 3002 completely gone!
+                    (22, 3003, 1200, 5, "LONG", 1),
+                    (23, 3003, 980, 12, "LONG", 1),  # newly posted undercut @ 980
+                    (31, 3004, 600, 1, "LONG", 1),
+                ]
+                db.record_blizzard_lots("Normal-Horde", t1, lots_t1)
+
+                obs = {
+                    int(r["item_id"]): dict(r)
+                    for r in db.conn.execute(
+                        "SELECT * FROM velocity_obs WHERE economy_key = 'Normal-Horde' AND ts = ?",
+                        (t1,),
+                    ).fetchall()
+                }
+                self.assertAlmostEqual(obs[3001]["weighted_sold"], 4.0 + 3.4, places=4)
+                self.assertAlmostEqual(obs[3002]["weighted_sold"], 4.75, places=4)
+                self.assertAlmostEqual(obs[3003]["weighted_sold"], 13.4, places=4)
+                self.assertAlmostEqual(obs[3004]["weighted_sold"], 0.95, places=4)
+
+    def test_non_commodity_multi_unit_scaling_repost_cap_and_empty_snapshots(self) -> None:
+        t0 = 1_796_500_000
+        t1 = t0 + 3600
+        with tempfile.TemporaryDirectory() as tmp:
+            with SnapshotDB(Path(tmp) / "v2_noncomm.sqlite3") as db:
+                # Empty snapshots table -> econ_min_ts must fall back safely without error
+                db.record_blizzard_lots(
+                    "Normal-Horde",
+                    t0,
+                    [
+                        # Multi-unit non-commodity (qty==5, is_commodity==0): 2 stacks @ 1000
+                        (1, 4001, 1000, 5, "LONG", 0),
+                        (2, 4001, 1000, 5, "LONG", 0),
+                        # Reposted non-commodity: 1 stack @ 2000 cancelled & reposted @ 1900 (near_repost -> 0.20)
+                        (3, 4002, 2000, 5, "LONG", 0),
+                    ],
+                )
+                db.record_blizzard_lots(
+                    "Normal-Horde",
+                    t1,
+                    [
+                        (2, 4001, 1000, 5, "LONG", 0),  # lot 1 (qty 5) cleared: net_drop=5 -> 5*0.85=4.25
+                        (4, 4002, 1900, 5, "LONG", 0),  # lot 3 reposted @ 1900 (new_tot>=prev_tot, dir=-1 -> 5*0.20=1.0)
+                    ],
+                )
+                obs = {
+                    int(r["item_id"]): dict(r)
+                    for r in db.conn.execute(
+                        "SELECT * FROM velocity_obs WHERE economy_key = 'Normal-Horde' AND ts = ?",
+                        (t1,),
+                    ).fetchall()
+                }
+                self.assertAlmostEqual(obs[4001]["weighted_sold"], 4.25, places=4)
+                self.assertAlmostEqual(obs[4002]["weighted_sold"], 1.0, places=4)
+                v4001 = db.get_item_velocity("Normal-Horde", 4001)
+                self.assertIsNotNone(v4001)
+                self.assertEqual(v4001["flags"] & 1, 0)  # non-commodity flag bit 0 == 0
+
+    def test_first_seen_prune_survival_dormant_boe_new_item_damping_and_v2_cutover(
+        self,
+    ) -> None:
+        base_ts = 1_795_000_000
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "v2_windows.sqlite3"
+            with SnapshotDB(db_path) as db:
+                # 1) Seed 35-day-old dormant BoE 50001 and mature commodity 13511 -> prune_old must preserve item_first_seen!
+                old_35d = base_ts - 35 * 86400
+                db.ingest_snapshot(
+                    "Normal-Horde",
+                    "blizzard",
+                    old_35d,
+                    [
+                        {"item_id": 50001, "min_buyout": 900000, "market_value": 900000, "qty": 1, "num_auctions": 1},
+                        {"item_id": 13511, "min_buyout": 37000, "market_value": 37000, "qty": 50, "num_auctions": 10},
+                    ],
+                    tz=timezone.utc,
+                )
+                now_ts = base_ts + 168 * 3600
+                pruned = db.prune_old(now_ts=now_ts, retention_days=30)
+                self.assertEqual(pruned, 2)
+                fs_boe = db.conn.execute(
+                    "SELECT first_ts FROM item_first_seen WHERE economy_key = 'Normal-Horde' AND item_id = 50001"
+                ).fetchone()
+                self.assertIsNotNone(fs_boe)
+                self.assertEqual(int(fs_boe[0]), old_35d)
+
+                # Populate 168 hourly velocity_windows [base_ts+1h .. base_ts+168h]
+                with db.conn:
+                    for h in range(1, 169):
+                        db.conn.execute(
+                            "INSERT INTO velocity_windows (economy_key, ts, dt_hours) VALUES (?, ?, ?)",
+                            ("Normal-Horde", base_ts + h * 3600, 1.0),
+                        )
+                    # Dormant BoE 50001 sells 1 unit at now_ts -> must stay on 168h denominator (0.143/d), is_new=0!
+                    db.conn.execute(
+                        "INSERT INTO velocity_obs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        ("Normal-Horde", 50001, now_ts, 1.0, 1, 1.0, 1),
+                    )
+                    # New commodity 274273 launched 15h before now_ts (first_ts = now_ts - 15*3600) with 63.0 weighted sold
+                    db.conn.execute(
+                        "INSERT OR REPLACE INTO item_first_seen VALUES (?, ?, ?)",
+                        ("Normal-Horde", 274273, now_ts - 15 * 3600),
+                    )
+                    db.conn.execute(
+                        "INSERT INTO velocity_obs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        ("Normal-Horde", 274273, now_ts, 1.0, 70, 63.0, 1),
+                    )
+                    # Brand-new commodity 274299 with only 2 diffs (ts > first_ts): <3 diff gate -> est=0, conf=0
+                    db.conn.execute(
+                        "INSERT OR REPLACE INTO item_first_seen VALUES (?, ?, ?)",
+                        ("Normal-Horde", 274299, now_ts - 2 * 3600),
+                    )
+                    db.conn.execute(
+                        "INSERT INTO velocity_obs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        ("Normal-Horde", 274299, now_ts, 1.0, 10, 9.5, 1),
+                    )
+                    # Zero-vanish <7d commodity 274298 listed in prev_blizzard_lots (first seen 10h ago) -> unioned!
+                    db.conn.execute(
+                        "INSERT OR REPLACE INTO item_first_seen VALUES (?, ?, ?)",
+                        ("Normal-Horde", 274298, now_ts - 10 * 3600),
+                    )
+                    db.conn.executemany(
+                        """
+                        INSERT INTO prev_blizzard_lots (
+                            economy_key, auction_id, item_id, unit_price, qty,
+                            time_left, ts, is_commodity, min_expiry_ts, max_expiry_ts
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            ("Normal-Horde", 701, 274273, 30000, 20, "LONG", now_ts, 1, now_ts + 7200, now_ts + 43200),
+                            ("Normal-Horde", 702, 274299, 30000, 10, "LONG", now_ts, 1, now_ts + 7200, now_ts + 43200),
+                            ("Normal-Horde", 703, 274298, 30000, 15, "LONG", now_ts, 1, now_ts + 7200, now_ts + 43200),
+                        ],
+                    )
+
+                db.rebuild_velocity("Normal-Horde", now_ts=now_ts)
+                v_boe = db.get_item_velocity("Normal-Horde", 50001)
+                self.assertEqual(v_boe["obs_hours"], 168)
+                self.assertEqual(v_boe["denom_hours_x10"], 1680)
+                self.assertEqual(v_boe["flags"] & 2, 0)  # is_new == 0
+                self.assertEqual(v_boe["est_daily_x1000"], int(round((1.0 / 168.0) * 24.0 * 1000.0)))
+
+                v_new = db.get_item_velocity("Normal-Horde", 274273)
+                self.assertEqual(v_new["obs_hours"], 15)
+                self.assertEqual(v_new["denom_hours_x10"], 210)  # max(12, min(24, 15+6)) = 21.0h
+                self.assertEqual(v_new["confidence"], 1)
+                self.assertEqual(v_new["flags"], 7)  # is_comm(1) | is_new(2) | has_24h(4)
+                self.assertEqual(v_new["est_daily_x1000"], int(round((63.0 / 21.0) * 24.0 * 1000.0)))
+                self.assertEqual(v_new["est_24h_x1000"], v_new["est_daily_x1000"])
+
+                v_collect = db.get_item_velocity("Normal-Horde", 274299)
+                self.assertEqual(v_collect["est_daily_x1000"], 0)
+                self.assertEqual(v_collect["confidence"], 0)
+                self.assertEqual(v_collect["flags"] & 4, 0)  # has_24h == 0
+
+                v_zero_new = db.get_item_velocity("Normal-Horde", 274298)
+                self.assertIsNotNone(v_zero_new)
+                self.assertEqual(v_zero_new["raw_7d"], 0)
+                self.assertEqual(v_zero_new["est_daily_x1000"], 0)
+                self.assertEqual(v_zero_new["obs_hours"], 10)
+                self.assertEqual(v_zero_new["denom_hours_x10"], 160)
+                self.assertEqual(v_zero_new["flags"] & 3, 3)
+
+            # 2) Test <3 obs gate specifically with 2 polls 1.6h apart (active_hours = 3.2h, obs_count = 2 < 3)
+            with SnapshotDB(tmp_path / "v2_two_polls.sqlite3") as db:
+                t_e0 = base_ts
+                with db.conn:
+                    for h in range(1, 51):
+                        db.conn.execute(
+                            "INSERT INTO velocity_windows VALUES (?, ?, ?)",
+                            ("Normal-Horde", t_e0 + h * 3600, 1.0),
+                        )
+                    t_launch = t_e0 + 50 * 3600
+                    t_p1 = t_launch + int(1.6 * 3600)
+                    t_p2 = t_p1 + int(1.6 * 3600)
+                    db.conn.execute("INSERT INTO velocity_windows VALUES (?, ?, ?)", ("Normal-Horde", t_p1, 1.6))
+                    db.conn.execute("INSERT INTO velocity_windows VALUES (?, ?, ?)", ("Normal-Horde", t_p2, 1.6))
+                    db.conn.execute("INSERT INTO item_first_seen VALUES (?, ?, ?)", ("Normal-Horde", 274276, t_launch))
+                    db.conn.execute(
+                        "INSERT INTO velocity_obs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        ("Normal-Horde", 274276, t_p2, 1.6, 5, 4.75, 1),
+                    )
+                    db.conn.execute(
+                        "INSERT INTO prev_blizzard_lots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("Normal-Horde", 99, 274276, 37000, 5, "LONG", t_p2, 1, t_p2 + 7200, t_p2 + 43200),
+                    )
+                db.rebuild_velocity("Normal-Horde", now_ts=t_p2)
+                v_two = db.get_item_velocity("Normal-Horde", 274276)
+                self.assertEqual(v_two["est_daily_x1000"], 0)
+                self.assertEqual(v_two["confidence"], 0)
+
+            # 3) Test v1 -> v2 migration setting velocity_v2_min_ts and cutover activating at >= 3 post-cutover windows
+            # on a mature >=48h DB, keeping is_new, <3-diff gating, diurnal damping, and <7d zero-vanish union intact!
+            cut_path = tmp_path / "v1_cutover.sqlite3"
+            raw = sqlite3.connect(str(cut_path))
+            raw.executescript(
+                """
+                CREATE TABLE velocity_obs (
+                    economy_key TEXT NOT NULL, item_id INTEGER NOT NULL, ts INTEGER NOT NULL,
+                    dt_hours REAL NOT NULL, raw_vanished INTEGER NOT NULL, weighted_sold REAL NOT NULL,
+                    floor_dir INTEGER NOT NULL, PRIMARY KEY (economy_key, item_id, ts)
+                );
+                CREATE TABLE velocity_windows (
+                    economy_key TEXT NOT NULL, ts INTEGER NOT NULL, dt_hours REAL NOT NULL,
+                    PRIMARY KEY (economy_key, ts)
+                );
+                CREATE TABLE item_velocity (
+                    economy_key TEXT NOT NULL, item_id INTEGER NOT NULL, est_daily_x1000 INTEGER NOT NULL,
+                    obs_hours INTEGER NOT NULL, confidence INTEGER NOT NULL, raw_7d INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL, PRIMARY KEY (economy_key, item_id)
+                );
+                CREATE TABLE prev_blizzard_lots (
+                    economy_key TEXT NOT NULL, auction_id INTEGER NOT NULL, item_id INTEGER NOT NULL,
+                    unit_price INTEGER NOT NULL, qty INTEGER NOT NULL, time_left TEXT NOT NULL,
+                    ts INTEGER NOT NULL, PRIMARY KEY (economy_key, auction_id)
+                );
+                """
+            )
+            # Populate 72 pre-upgrade hourly windows (base_ts + 1h .. base_ts + 72h)
+            for h in range(1, 73):
+                raw.execute(
+                    "INSERT INTO velocity_windows VALUES ('Normal-Horde', ?, 1.0)",
+                    (base_ts + h * 3600,),
+                )
+            t_v1_end = base_ts + 72 * 3600
+            raw.execute(
+                "INSERT INTO velocity_obs VALUES ('Normal-Horde', 13511, ?, 1.0, 100, 5.0, -1)",
+                (t_v1_end - 3600,),
+            )
+            raw.execute(
+                "INSERT INTO velocity_obs VALUES ('Normal-Horde', 13511, ?, 1.0, 100, 5.0, -1)",
+                (t_v1_end,),
+            )
+            raw.commit()
+            raw.close()
+
+            with SnapshotDB(cut_path) as db:
+                self.assertEqual(int(db.get_meta("velocity_v2_min_ts")), t_v1_end + 1)
+                t_flask_first = t_v1_end - 12 * 3600  # 12h before cutover -> 15h old at Poll 3
+                ts3 = t_v1_end + 3600
+                ts4 = t_v1_end + 2 * 3600
+                ts5 = t_v1_end + 3 * 3600
+                with db.conn:
+                    db.conn.execute(
+                        "INSERT OR REPLACE INTO item_first_seen VALUES ('Normal-Horde', 13511, ?)",
+                        (base_ts + 3600,),
+                    )
+                    db.conn.execute(
+                        "INSERT OR REPLACE INTO item_first_seen VALUES ('Normal-Horde', 274274, ?)",
+                        (t_flask_first,),
+                    )
+                    db.conn.execute(
+                        "INSERT OR REPLACE INTO prev_blizzard_lots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("Normal-Horde", 801, 274274, 28000, 10, "LONG", ts4, 1, ts4 + 7200, ts4 + 43200),
+                    )
+                    # Add 2 post-v2 windows (< 3) -> still uses full 7d window (74 windows total)
+                    for ts in (ts3, ts4):
+                        db.conn.execute("INSERT INTO velocity_windows VALUES (?, ?, ?)", ("Normal-Horde", ts, 1.0))
+                        db.conn.execute("INSERT INTO velocity_obs VALUES (?, ?, ?, ?, ?, ?, ?)", ("Normal-Horde", 13511, ts, 1.0, 20, 20.0, 1))
+                        db.conn.execute("INSERT INTO velocity_obs VALUES (?, ?, ?, ?, ?, ?, ?)", ("Normal-Horde", 274274, ts, 1.0, 5, 4.2, 1))
+                db.rebuild_velocity("Normal-Horde", now_ts=ts4)
+                self.assertEqual(db.get_velocity_obs_hours("Normal-Horde", now_ts=ts4), 74)
+                v_pre = db.get_item_velocity("Normal-Horde", 13511)
+                self.assertEqual(v_pre["raw_7d"], 240)
+
+                # Add 3rd post-v2 window (>= 3) -> cutover activates, excluding pre-upgrade 0.05x rows,
+                # while mature econ_span_hours >= 48h preserves is_new, <3-diff gate, damping, and zero-vanish union!
+                with db.conn:
+                    db.conn.execute("INSERT INTO velocity_windows VALUES (?, ?, ?)", ("Normal-Horde", ts5, 1.0))
+                    db.conn.execute("INSERT INTO velocity_obs VALUES (?, ?, ?, ?, ?, ?, ?)", ("Normal-Horde", 13511, ts5, 1.0, 20, 20.0, 1))
+                    db.conn.execute("INSERT INTO velocity_obs VALUES (?, ?, ?, ?, ?, ?, ?)", ("Normal-Horde", 274274, ts5, 1.0, 5, 4.2, 1))
+                    # Post-cutover 1-diff brand-new commodity 274299 (first seen at ts4, burst of 19.0 at ts5)
+                    db.conn.execute("INSERT OR REPLACE INTO item_first_seen VALUES ('Normal-Horde', 274299, ?)", (ts4,))
+                    db.conn.execute("INSERT INTO velocity_obs VALUES (?, ?, ?, ?, ?, ?, ?)", ("Normal-Horde", 274299, ts5, 1.0, 20, 19.0, 1))
+                    db.conn.execute(
+                        "INSERT OR REPLACE INTO prev_blizzard_lots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("Normal-Horde", 802, 274299, 30000, 10, "LONG", ts5, 1, ts5 + 7200, ts5 + 43200),
+                    )
+                    # Post-cutover zero-vanish <7d commodity 274298 (first seen at ts4, listed at ts5 with 0 vanishes)
+                    db.conn.execute("INSERT OR REPLACE INTO item_first_seen VALUES ('Normal-Horde', 274298, ?)", (ts4,))
+                    db.conn.execute(
+                        "INSERT OR REPLACE INTO prev_blizzard_lots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("Normal-Horde", 803, 274298, 30000, 10, "LONG", ts5, 1, ts5 + 7200, ts5 + 43200),
+                    )
+                db.rebuild_velocity("Normal-Horde", now_ts=ts5)
+                self.assertEqual(db.get_velocity_obs_hours("Normal-Horde", now_ts=ts5), 3)
+                self.assertAlmostEqual(db.get_velocity_total_hours("Normal-Horde", now_ts=ts5), 3.0)
+                v_post = db.get_item_velocity("Normal-Horde", 13511)
+                self.assertEqual(v_post["raw_7d"], 60)
+                self.assertEqual(v_post["est_daily_x1000"], 480000)  # (60 / 3) * 24 * 1000
+                self.assertEqual(v_post["flags"] & 2, 0)  # mature item -> is_new == 0
+
+                # Pre-cutover <7d flask 274274: stays is_new=1, obs_hours=15 (not reset to 3!),
+                # eff_denom_hours = 3.0 * (21.0 / 15.0) = 4.2h -> est = (12.6 / 4.2) * 24 = 72.0/d
+                v_flask = db.get_item_velocity("Normal-Horde", 274274)
+                self.assertIsNotNone(v_flask)
+                self.assertEqual(v_flask["flags"] & 3, 3)  # is_comm | is_new
+                self.assertEqual(v_flask["obs_hours"], 15)
+                self.assertEqual(v_flask["confidence"], 1)
+                self.assertEqual(v_flask["denom_hours_x10"], 42)
+                self.assertEqual(v_flask["est_daily_x1000"], 72000)
+
+                # Post-cutover 1-diff launch burst 274299: MUST stay Collecting (0, conf=0), NOT 152/d!
+                v_burst = db.get_item_velocity("Normal-Horde", 274299)
+                self.assertIsNotNone(v_burst)
+                self.assertEqual(v_burst["flags"] & 3, 3)
+                self.assertEqual(v_burst["flags"] & 4, 0)
+                self.assertEqual(v_burst["est_daily_x1000"], 0)
+                self.assertEqual(v_burst["confidence"], 0)
+                self.assertEqual(v_burst["obs_hours"], 1)
+                self.assertEqual(v_burst["denom_hours_x10"], 120)
+
+                # Post-cutover zero-vanish <7d commodity 274298: unioned into item_velocity as Collecting!
+                v_zv = db.get_item_velocity("Normal-Horde", 274298)
+                self.assertIsNotNone(v_zv)
+                self.assertEqual(v_zv["raw_7d"], 0)
+                self.assertEqual(v_zv["est_daily_x1000"], 0)
+                self.assertEqual(v_zv["confidence"], 0)
+                self.assertEqual(v_zv["flags"] & 3, 3)
+
+    def test_meta_velocity_total_hours_x10_and_velocity_truncated_lua51(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "v2_trunc.sqlite3"
+            out_dir = tmp_path / "MerchantMaster_Snapshots"
+            cat_file = tmp_path / "Data_Recipes.lua"
+            cat_file.write_text('\tI(13468, "Black Lotus", 0)\n', encoding="utf-8")
+            t0 = int(datetime(2026, 11, 20, 10, 0, 0, tzinfo=timezone.utc).timestamp())
+            t1 = t0 + int(1.5 * 3600)
+
+            with SnapshotDB(db_path) as db:
+                items = [
+                    {
+                        "item_id": 13468 + i,
+                        "min_buyout": 50000 + i * 100,
+                        "market_value": 51000 + i * 100,
+                        "qty": 20,
+                        "num_auctions": 4,
+                    }
+                    for i in range(15)
+                ]
+                db.ingest_snapshot("Normal-Horde", "blizzard", t1, items, tz=timezone.utc)
+                db.record_blizzard_lots(
+                    "Normal-Horde",
+                    t0,
+                    [(100 + i, 13468 + i, 50000 + i * 100, 10, "LONG", 1) for i in range(15)],
+                )
+                db.record_blizzard_lots(
+                    "Normal-Horde",
+                    t1,
+                    [(100 + i, 13468 + i, 50000 + i * 100, 6, "LONG", 1) for i in range(15)],
+                )
+                db.rebuild_heatmaps("Normal-Horde", now_ts=t1, retention_days=30)
+
+                res_full = export_snapshot_lua(
+                    db=db,
+                    out_dir=out_dir,
+                    catalog_path=cat_file,
+                    retention_days=30,
+                    max_export_bytes=8 * 1024 * 1024,
+                    now_ts=t1,
+                )
+                self.assertFalse(res_full["economies"]["Normal-Horde"]["velocity_truncated"])
+                self.assertEqual(res_full["economies"]["Normal-Horde"]["velocity_total_hours_x10"], 15)
+
+                full_txt = (out_dir / "SnapshotData.lua").read_text(encoding="ascii")
+                base_no_vel_h7 = sum(
+                    len((ln + "\n").encode("ascii"))
+                    for ln in full_txt.splitlines()
+                    if '"VELOCITY"' not in ln and '"HEAT7X24"' not in ln
+                )
+                vel_line = [ln for ln in full_txt.splitlines() if '"VELOCITY"' in ln][0]
+                first_vel_only = vel_line.split(";")[0] + "]])\n"
+                tight_cap = base_no_vel_h7 + len(first_vel_only.encode("ascii")) + 10
+
+                res_trunc = export_snapshot_lua(
+                    db=db,
+                    out_dir=out_dir,
+                    catalog_path=cat_file,
+                    retention_days=30,
+                    max_export_bytes=tight_cap,
+                    now_ts=t1,
+                )
+                self.assertTrue(res_trunc["truncated"])
+                self.assertLessEqual(res_trunc["bytes"], tight_cap)
+                self.assertTrue(res_trunc["economies"]["Normal-Horde"]["velocity_truncated"])
+                self.assertLess(res_trunc["economies"]["Normal-Horde"]["velocity_count"], 15)
+
+                self.assertTrue(LUA_EXE.is_file(), f"lua.exe missing at {LUA_EXE}")
+                harness = tmp_path / "verify_v2_trunc.lua"
+                harness.write_text(
+                    r"""
+local byTag = {}
+_G.MERCHANTMASTER_LOAD_SNAPSHOTS = function(tag, econ, data)
+    byTag[tag] = data
+end
+local ns = {}
+assert(loadfile(arg[1]))("MerchantMaster_Snapshots", ns)
+assert(loadfile(arg[2]))("MerchantMaster_Snapshots", ns)
+local metaFn = assert(loadstring(byTag["META"]))
+setfenv(metaFn, {})
+local meta = metaFn()
+assert(meta.velocityTotalHoursX10 == 15, "expected velocityTotalHoursX10=15, got " .. tostring(meta.velocityTotalHoursX10))
+assert(meta.velocityTruncated == true, "expected velocityTruncated=true")
+assert(meta.velocityCount > 0 and meta.velocityCount < 15, "expected partial velocityCount, got " .. tostring(meta.velocityCount))
+print("LUA51_V2_TRUNC_OK")
+""",
+                    encoding="utf-8",
+                )
+                proc = subprocess.run(
+                    [
+                        str(LUA_EXE),
+                        str(harness),
+                        str(out_dir / "MerchantMaster_Snapshots.lua"),
+                        str(out_dir / "SnapshotData.lua"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("LUA51_V2_TRUNC_OK", proc.stdout)
 
 
 if __name__ == "__main__":

@@ -659,12 +659,15 @@ def run_sync(args: argparse.Namespace) -> int:
                     print(msg)
                 else:
                     for econ, snap in sorted(blizz["economies"].items()):
+                        upd_c = bool(snap.get("updated_commodities", True))
+                        upd_nc = bool(snap.get("updated_non_commodities", True))
+                        half_skew = upd_c != upd_nc
                         res = db.ingest_snapshot(
                             economy_key=econ,
                             source="blizzard",
                             snapshot_ts=snap["snapshot_ts"],
                             rows=snap["items"],
-                            force=bool(args.force),
+                            force=bool(args.force) or half_skew,
                             tz=cfg.tz,
                             include_depth=False,
                         )
@@ -687,6 +690,10 @@ def run_sync(args: argparse.Namespace) -> int:
                                 economy_key=econ,
                                 snapshot_ts=snap["snapshot_ts"],
                                 lots=snap.get("lots", []),
+                                updated_commodities=upd_c,
+                                updated_non_commodities=upd_nc,
+                                comm_snapshot_ts=snap.get("comm_snapshot_ts"),
+                                non_comm_snapshot_ts=snap.get("non_comm_snapshot_ts"),
                             )
                             velocity_rebuilt_economies.add(econ)
                             if zeroed_cnt or expired_cnt:

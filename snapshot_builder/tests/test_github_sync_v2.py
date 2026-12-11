@@ -1508,6 +1508,135 @@ class TestSetupGuiV2(unittest.TestCase):
             self.assertTrue(pub_calls[0]["export_lua"])
             self.assertEqual(t0 + 3600, t1)
 
+    def test_meta_v2_item_velocity_10col_item_first_seen_and_replica_rebuild_guard(
+        self,
+    ) -> None:
+        import gzip
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pub_db_path = tmp_path / "pub_v2.sqlite3"
+            con_db_path = tmp_path / "con_v2.sqlite3"
+            stage_dir = tmp_path / "stage_v2"
+            t_start = _utc_ts(2026, 11, 20, 0, 0)
+            t_now = t_start + 72 * 3600
+
+            with SnapshotDB(pub_db_path) as pub_db:
+                # Seed 72 hourly polls so item 13468 is mature and 274274 is a newly launched commodity (15h old)
+                for h in range(73):
+                    ts = t_start + h * 3600
+                    rows = [
+                        {
+                            "item_id": 13468,
+                            "min_buyout": 80000,
+                            "market_value": 82000,
+                            "qty": 20,
+                            "num_auctions": 4,
+                            "is_commodity": 1,
+                        }
+                    ]
+                    if h >= 57:
+                        rows.append(
+                            {
+                                "item_id": 274274,
+                                "min_buyout": 28000,
+                                "market_value": 28500,
+                                "qty": 40,
+                                "num_auctions": 6,
+                                "is_commodity": 1,
+                            }
+                        )
+                    pub_db.ingest_snapshot("Normal-Horde", "blizzard", ts, rows, tz=timezone.utc)
+                    lots = [(1000 + h, 13468, 80000, 10, "LONG", 1)]
+                    if h >= 57:
+                        lots.append((2000 + h, 274274, 28000, 10, "LONG", 1))
+                    pub_db.record_blizzard_lots("Normal-Horde", ts, lots)
+
+                pub_v_lotus = pub_db.get_item_velocity("Normal-Horde", 13468)
+                pub_v_flask = pub_db.get_item_velocity("Normal-Horde", 274274)
+                self.assertIsNotNone(pub_v_lotus)
+                self.assertIsNotNone(pub_v_flask)
+                self.assertEqual(pub_v_flask["obs_hours"], 15)
+                self.assertEqual(pub_v_flask["denom_hours_x10"], 210)
+                self.assertEqual(pub_v_flask["flags"] & 3, 3)
+
+                build_release_bundle(
+                    db=pub_db, stage_dir=stage_dir, now_ts=t_now, retention_days=30
+                )
+
+            meta_payload = json.loads(
+                gzip.decompress((stage_dir / META_LATEST_FILENAME).read_bytes()).decode(
+                    "utf-8"
+                )
+            )
+            self.assertEqual(meta_payload["schema_version"], 2)
+            self.assertIn("item_first_seen", meta_payload)
+            vel_by_id = {int(r[1]): r for r in meta_payload["item_velocity"]}
+            self.assertEqual(len(vel_by_id[274274]), 10)
+            self.assertEqual(vel_by_id[274274][8], 210)
+
+            with SnapshotDB(con_db_path) as con_db:
+                res = pull_from_github(
+                    db=con_db, local_dir=stage_dir, out_dir=None, retention_days=30
+                )
+                self.assertTrue(res["ok"])
+
+                con_v_flask = con_db.get_item_velocity("Normal-Horde", 274274)
+                self.assertIsNotNone(con_v_flask)
+                self.assertEqual(con_v_flask["est_daily_x1000"], pub_v_flask["est_daily_x1000"])
+                self.assertEqual(con_v_flask["est_24h_x1000"], pub_v_flask["est_24h_x1000"])
+                self.assertEqual(con_v_flask["denom_hours_x10"], 210)
+                self.assertEqual(con_v_flask["flags"], pub_v_flask["flags"])
+                self.assertAlmostEqual(con_v_flask["denom_hours"], 21.0)
+
+                fs_row = con_db.conn.execute(
+                    "SELECT first_ts FROM item_first_seen WHERE economy_key = 'Normal-Horde' AND item_id = 274274"
+                ).fetchone()
+                self.assertIsNotNone(fs_row)
+                self.assertEqual(int(fs_row[0]), t_start + 57 * 3600)
+
+                # Meta-synced replica has 0 local velocity_obs and 0 prev_blizzard_lots:
+                # rebuild_velocity() MUST preserve item_velocity instead of wiping it!
+                rebuilt = con_db.rebuild_velocity("Normal-Horde", now_ts=t_now)
+                self.assertEqual(rebuilt["velocity_items"], 2)
+                self.assertIsNotNone(con_db.get_item_velocity("Normal-Horde", 274274))
+                self.assertIsNotNone(con_db.get_item_velocity("Normal-Horde", 13468))
+
+                # Also test dict entries + legacy 7-element list fallback in ingest_latest_meta_payload
+                con_db.ingest_latest_meta_payload(
+                    {
+                        "schema_version": 2,
+                        "economies": ["PvP-Horde"],
+                        "item_velocity": [
+                            ["PvP-Horde", 1001, 12000, 48, 2, 24, t_now],  # legacy 7-element list
+                            {
+                                "economy_key": "PvP-Horde",
+                                "item_id": 1002,
+                                "est_daily_x1000": 48000,
+                                "obs_hours": 15,
+                                "confidence": 1,
+                                "raw_7d": 30,
+                                "updated_at": t_now,
+                                "est_24h_x1000": 48000,
+                                "denom_hours_x10": 210,
+                                "flags": 7,
+                            },
+                        ],
+                        "item_first_seen": [
+                            {"economy_key": "PvP-Horde", "item_id": 1002, "first_ts": t_now - 15 * 3600},
+                            ["PvP-Horde", 1001, t_start],
+                        ],
+                    }
+                )
+                v1001 = con_db.get_item_velocity("PvP-Horde", 1001)
+                v1002 = con_db.get_item_velocity("PvP-Horde", 1002)
+                self.assertEqual((v1001["est_24h_x1000"], v1001["denom_hours_x10"], v1001["flags"]), (0, 0, 0))
+                self.assertEqual((v1002["est_24h_x1000"], v1002["denom_hours_x10"], v1002["flags"]), (48000, 210, 7))
+                fs_1002 = con_db.conn.execute(
+                    "SELECT first_ts FROM item_first_seen WHERE economy_key = 'PvP-Horde' AND item_id = 1002"
+                ).fetchone()
+                self.assertEqual(int(fs_1002[0]), t_now - 15 * 3600)
+
 
 class TestGitHubSyncResilienceAndErrors(unittest.TestCase):
     def test_ssl_context_and_transient_retry(self) -> None:

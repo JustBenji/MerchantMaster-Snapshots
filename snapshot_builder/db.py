@@ -17,11 +17,15 @@ from .config import RETENTION_DAYS
 MAX_DEPTH_TIERS = 6
 VELOCITY_MIN_DT_HOURS = 0.25
 VELOCITY_MAX_DT_HOURS = 6.0
-VELOCITY_MEDIUM_MAX_DT_HOURS = 0.5
 VELOCITY_WINDOW_DAYS = 7
-VELOCITY_CANCEL_REPOST_WEIGHT = 0.05
 VELOCITY_SINGLE_TIER_CLEAR_WEIGHT = 0.85
 _CANONICAL_TIME_LEFT = frozenset(("SHORT", "MEDIUM", "LONG", "VERY_LONG"))
+_TIME_LEFT_BOUNDS_SEC: Dict[str, Tuple[int, int]] = {
+    "SHORT": (0, 1800),
+    "MEDIUM": (1800, 7200),
+    "LONG": (7200, 43200),
+    "VERY_LONG": (43200, 172800),
+}
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -113,6 +117,9 @@ CREATE TABLE IF NOT EXISTS prev_blizzard_lots (
     qty           INTEGER NOT NULL,
     time_left     TEXT NOT NULL,
     ts            INTEGER NOT NULL,
+    is_commodity  INTEGER NOT NULL DEFAULT 0,
+    min_expiry_ts INTEGER NOT NULL DEFAULT 0,
+    max_expiry_ts INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (economy_key, auction_id)
 );
 
@@ -134,13 +141,23 @@ CREATE INDEX IF NOT EXISTS idx_velocity_obs_ts
     ON velocity_obs(ts);
 
 CREATE TABLE IF NOT EXISTS item_velocity (
-    economy_key     TEXT NOT NULL,
-    item_id         INTEGER NOT NULL,
-    est_daily_x1000 INTEGER NOT NULL,
-    obs_hours       INTEGER NOT NULL,
-    confidence      INTEGER NOT NULL,
-    raw_7d          INTEGER NOT NULL,
-    updated_at      INTEGER NOT NULL,
+    economy_key      TEXT NOT NULL,
+    item_id          INTEGER NOT NULL,
+    est_daily_x1000  INTEGER NOT NULL,
+    obs_hours        INTEGER NOT NULL,
+    confidence       INTEGER NOT NULL,
+    raw_7d           INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL,
+    est_24h_x1000    INTEGER NOT NULL DEFAULT 0,
+    denom_hours_x10  INTEGER NOT NULL DEFAULT 0,
+    flags            INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (economy_key, item_id)
+);
+
+CREATE TABLE IF NOT EXISTS item_first_seen (
+    economy_key  TEXT NOT NULL,
+    item_id      INTEGER NOT NULL,
+    first_ts     INTEGER NOT NULL,
     PRIMARY KEY (economy_key, item_id)
 );
 
@@ -242,6 +259,20 @@ def _qty_at_or_below(prefix: Tuple[List[int], List[int]], price: int) -> int:
     return cum[idx] if idx >= 0 else 0
 
 
+def _initial_expiry_bounds(
+    ts_val: int, tl: str, continuous_prev_ts: Optional[int]
+) -> Tuple[int, int]:
+    """Compute initial wall-clock (min_expiry_ts, max_expiry_ts) bounds for a lot."""
+    if tl == "MEDIUM":
+        if continuous_prev_ts is None:
+            return (ts_val + 1800, ts_val + 1800)
+        min_e = max(continuous_prev_ts + 7200, ts_val + 1800)
+        max_e = max(min_e, ts_val + 7200)
+        return (min_e, max_e)
+    lb, ub = _TIME_LEFT_BOUNDS_SEC.get(tl, (0, 1800))
+    return (ts_val + lb, ts_val + ub)
+
+
 class SnapshotDB:
     """SQLite WAL-backed store for AH snapshots and 7x24 heatmaps."""
 
@@ -274,6 +305,74 @@ class SnapshotDB:
         self.conn.execute("PRAGMA foreign_keys=ON;")
         self.conn.executescript(SCHEMA_SQL)
         self.conn.execute("DROP INDEX IF EXISTS idx_prev_blizzard_lots_econ_item;")
+
+        prev_cols = {
+            str(r[1])
+            for r in self.conn.execute('PRAGMA table_info("prev_blizzard_lots")').fetchall()
+        }
+        if "is_commodity" not in prev_cols:
+            self.conn.execute(
+                "ALTER TABLE prev_blizzard_lots ADD COLUMN is_commodity INTEGER NOT NULL DEFAULT 0;"
+            )
+            self.conn.execute(
+                "UPDATE prev_blizzard_lots SET is_commodity = 1 WHERE qty > 1;"
+            )
+        if "min_expiry_ts" not in prev_cols:
+            self.conn.execute(
+                "ALTER TABLE prev_blizzard_lots ADD COLUMN min_expiry_ts INTEGER NOT NULL DEFAULT 0;"
+            )
+        if "max_expiry_ts" not in prev_cols:
+            self.conn.execute(
+                "ALTER TABLE prev_blizzard_lots ADD COLUMN max_expiry_ts INTEGER NOT NULL DEFAULT 0;"
+            )
+
+        vel_cols = {
+            str(r[1])
+            for r in self.conn.execute('PRAGMA table_info("item_velocity")').fetchall()
+        }
+        migrated_v1_velocity = "denom_hours_x10" not in vel_cols
+        for col_name, col_def in (
+            ("est_24h_x1000", "INTEGER NOT NULL DEFAULT 0"),
+            ("denom_hours_x10", "INTEGER NOT NULL DEFAULT 0"),
+            ("flags", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col_name not in vel_cols:
+                self.conn.execute(
+                    f"ALTER TABLE item_velocity ADD COLUMN {col_name} {col_def};"
+                )
+        if migrated_v1_velocity and self.get_meta("velocity_v2_min_ts") is None:
+            max_v1_row = self.conn.execute(
+                """
+                SELECT MAX(ts) FROM (
+                    SELECT MAX(ts) AS ts FROM velocity_obs
+                    UNION ALL
+                    SELECT MAX(ts) AS ts FROM velocity_windows
+                )
+                """
+            ).fetchone()
+            if max_v1_row is not None and max_v1_row[0] is not None:
+                self._set_meta_locked(
+                    "velocity_v2_min_ts", str(int(max_v1_row[0]) + 1)
+                )
+
+        if self.get_meta("item_first_seen_backfilled") != "1":
+            has_snaps = (
+                self.conn.execute("SELECT 1 FROM snapshots LIMIT 1").fetchone()
+                is not None
+            )
+            if has_snaps:
+                self.conn.execute(
+                    """
+                    INSERT INTO item_first_seen (economy_key, item_id, first_ts)
+                    SELECT economy_key, item_id, MIN(ts)
+                    FROM snapshots
+                    GROUP BY economy_key, item_id
+                    ON CONFLICT(economy_key, item_id) DO UPDATE SET
+                        first_ts = MIN(item_first_seen.first_ts, excluded.first_ts)
+                    """
+                )
+                self._set_meta_locked("item_first_seen_backfilled", "1")
+
         self.conn.commit()
         has_regsales = (
             self.conn.execute(
@@ -567,6 +666,10 @@ class SnapshotDB:
             )
             self._set_meta_locked(f"heatmap_mode:{economy_key}", "dirty")
             self._set_meta_locked(f"historical_synced:{economy_key}", "")
+            if snap_tuples:
+                self._upsert_item_first_seen_locked(
+                    (economy_key, int(t[1]), snap_ts) for t in snap_tuples
+                )
 
         return {
             "economy_key": economy_key,
@@ -849,14 +952,102 @@ class SnapshotDB:
         cur.close()
         return out
 
+    def _upsert_item_first_seen_locked(
+        self, pairs: Iterable[Tuple[str, int, int]]
+    ) -> None:
+        """Upsert earliest observed timestamp per (economy_key, item_id) inside a transaction."""
+        earliest: Dict[Tuple[str, int], int] = {}
+        for econ, iid, ts in pairs:
+            if not econ:
+                continue
+            item_id = int(iid)
+            ts_val = int(ts)
+            if item_id <= 0 or ts_val <= 0:
+                continue
+            key = (str(econ), item_id)
+            prev = earliest.get(key)
+            if prev is None or ts_val < prev:
+                earliest[key] = ts_val
+        if not earliest:
+            return
+        self.conn.executemany(
+            """
+            INSERT INTO item_first_seen (economy_key, item_id, first_ts)
+            VALUES (?, ?, ?)
+            ON CONFLICT(economy_key, item_id) DO UPDATE SET
+                first_ts = MIN(item_first_seen.first_ts, excluded.first_ts)
+            """,
+            [(econ, iid, ts_val) for (econ, iid), ts_val in earliest.items()],
+        )
+
+    def _resolve_velocity_cutoff(
+        self,
+        economy_key: str,
+        ref_ts: int,
+        window_days: int = VELOCITY_WINDOW_DAYS,
+    ) -> Tuple[int, int]:
+        """Return (cutoff_7d, eff_cutoff), activating velocity_v2_min_ts once >=3 v2 diffs exist."""
+        cutoff_7d = int(ref_ts) - int(window_days) * 86400
+        raw_v2 = self.get_meta("velocity_v2_min_ts")
+        try:
+            v2_min_ts = int(raw_v2) if raw_v2 else 0
+        except ValueError:
+            v2_min_ts = 0
+        if v2_min_ts > cutoff_7d:
+            row = self.conn.execute(
+                """
+                SELECT COUNT(DISTINCT ts) AS c
+                FROM (
+                    SELECT ts FROM velocity_obs WHERE economy_key = ? AND ts >= ?
+                    UNION ALL
+                    SELECT ts FROM velocity_windows WHERE economy_key = ? AND ts >= ?
+                )
+                """,
+                (economy_key, v2_min_ts, economy_key, v2_min_ts),
+            ).fetchone()
+            post_v2_count = int(row["c"]) if row is not None else 0
+            if post_v2_count >= 3:
+                return cutoff_7d, v2_min_ts
+        return cutoff_7d, cutoff_7d
+
     def _rebuild_velocity_locked(
         self,
         economy_key: str,
         now_ts: int,
         window_days: int = VELOCITY_WINDOW_DAYS,
+        known_comm_ids: Optional[Set[int]] = None,
     ) -> Dict[str, Any]:
         """Rebuild 7-day rolling item_velocity inside an active transaction."""
-        cutoff_7d = int(now_ts) - int(window_days) * 86400
+        local_obs_cnt = int(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM velocity_obs WHERE economy_key = ?",
+                (economy_key,),
+            ).fetchone()[0]
+        )
+        local_lot_cnt = int(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM prev_blizzard_lots WHERE economy_key = ?",
+                (economy_key,),
+            ).fetchone()[0]
+        )
+        existing_vel_rows = self.conn.execute(
+            "SELECT item_id, flags FROM item_velocity WHERE economy_key = ?",
+            (economy_key,),
+        ).fetchall()
+        if local_obs_cnt == 0 and local_lot_cnt == 0 and len(existing_vel_rows) > 0:
+            return {
+                "velocity_items": len(existing_vel_rows),
+                "obs_hours": self.get_velocity_obs_hours(
+                    economy_key, now_ts=now_ts, window_days=window_days
+                ),
+                "total_hours": self.get_velocity_total_hours(
+                    economy_key, now_ts=now_ts, window_days=window_days
+                ),
+            }
+
+        cutoff_7d, eff_cutoff = self._resolve_velocity_cutoff(
+            economy_key=economy_key, ref_ts=int(now_ts), window_days=window_days
+        )
         ts_rows = self.conn.execute(
             """
             SELECT ts, MAX(dt_hours) AS dt_hours
@@ -868,8 +1059,9 @@ class SnapshotDB:
                 WHERE economy_key = ? AND ts >= ?
             )
             GROUP BY ts
+            ORDER BY ts ASC
             """,
-            (economy_key, cutoff_7d, economy_key, cutoff_7d),
+            (economy_key, eff_cutoff, economy_key, eff_cutoff),
         ).fetchall()
 
         self.conn.execute(
@@ -879,43 +1071,244 @@ class SnapshotDB:
         if not ts_rows:
             return {"velocity_items": 0, "obs_hours": 0, "total_hours": 0.0}
 
-        obs_hours = len(ts_rows)
-        total_hours = sum(float(r["dt_hours"]) for r in ts_rows)
-        max_obs_ts = max(int(r["ts"]) for r in ts_rows)
-        confidence = 3 if obs_hours >= 48 else (2 if obs_hours >= 12 else 1)
-        denom_hours = max(1.0, total_hours)
+        if eff_cutoff > cutoff_7d:
+            ts_rows_7d = self.conn.execute(
+                """
+                SELECT ts, MAX(dt_hours) AS dt_hours
+                FROM (
+                    SELECT ts, dt_hours FROM velocity_obs
+                    WHERE economy_key = ? AND ts >= ?
+                    UNION ALL
+                    SELECT ts, dt_hours FROM velocity_windows
+                    WHERE economy_key = ? AND ts >= ?
+                )
+                GROUP BY ts
+                ORDER BY ts ASC
+                """,
+                (economy_key, cutoff_7d, economy_key, cutoff_7d),
+            ).fetchall()
+        else:
+            ts_rows_7d = ts_rows
 
+        win_ts = [int(r["ts"]) for r in ts_rows]
+        win_dt = [float(r["dt_hours"]) for r in ts_rows]
+        econ_obs_count = len(win_ts)
+        econ_total_hours = sum(win_dt)
+        max_obs_ts = win_ts[-1]
+
+        all_win_ts = (
+            [int(r["ts"]) for r in ts_rows_7d]
+            if ts_rows_7d is not ts_rows
+            else win_ts
+        )
+        all_win_dt = (
+            [float(r["dt_hours"]) for r in ts_rows_7d]
+            if ts_rows_7d is not ts_rows
+            else win_dt
+        )
+
+        min_candidates: List[int] = []
+        for min_sql in (
+            "SELECT MIN(first_ts) FROM item_first_seen WHERE economy_key = ?",
+            "SELECT MIN(snapshot_ts) FROM sync_runs WHERE economy_key = ? AND status = 'ok' AND snapshot_ts > 0",
+            "SELECT MIN(ts) FROM snapshots WHERE economy_key = ?",
+            "SELECT MIN(ts) FROM velocity_windows WHERE economy_key = ?",
+        ):
+            r_min = self.conn.execute(min_sql, (economy_key,)).fetchone()
+            if r_min is not None and r_min[0] is not None and int(r_min[0]) > 0:
+                min_candidates.append(int(r_min[0]))
+        econ_min_ts = min(min_candidates) if min_candidates else all_win_ts[0]
+        econ_span_hours = max(
+            sum(all_win_dt),
+            (max(int(now_ts), max_obs_ts) - econ_min_ts) / 3600.0,
+        )
+
+        comm_ids: Set[int] = set(known_comm_ids) if known_comm_ids else set()
+        for r_ex in existing_vel_rows:
+            if (int(r_ex["flags"] or 0) & 1) != 0:
+                comm_ids.add(int(r_ex["item_id"]))
+        for r_lot in self.conn.execute(
+            "SELECT DISTINCT item_id FROM prev_blizzard_lots WHERE economy_key = ? AND is_commodity = 1",
+            (economy_key,),
+        ).fetchall():
+            comm_ids.add(int(r_lot[0]))
+
+        first_seen_map: Dict[int, int] = {
+            int(r[0]): int(r[1])
+            for r in self.conn.execute(
+                "SELECT item_id, first_ts FROM item_first_seen WHERE economy_key = ?",
+                (economy_key,),
+            ).fetchall()
+        }
+
+        cutoff_24h = max(eff_cutoff, int(now_ts) - 86400)
         agg_rows = self.conn.execute(
             """
             SELECT
                 item_id,
                 SUM(raw_vanished) AS raw_7d,
-                SUM(weighted_sold) AS sum_weighted
+                SUM(weighted_sold) AS sum_weighted,
+                SUM(CASE WHEN ts >= ? THEN weighted_sold ELSE 0.0 END) AS sum_weighted_24h
             FROM velocity_obs
             WHERE economy_key = ? AND ts >= ?
             GROUP BY item_id
             HAVING SUM(raw_vanished) > 0
             ORDER BY item_id ASC
             """,
-            (economy_key, cutoff_7d),
+            (cutoff_24h, economy_key, eff_cutoff),
         ).fetchall()
 
+        agg_by_item: Dict[int, Tuple[int, float, float]] = {
+            int(r["item_id"]): (
+                int(r["raw_7d"]),
+                float(r["sum_weighted"]),
+                float(r["sum_weighted_24h"]),
+            )
+            for r in agg_rows
+        }
+
+        if econ_span_hours >= 48.0:
+            listed_ids: Set[int] = {
+                int(r[0])
+                for r in self.conn.execute(
+                    "SELECT item_id FROM item_latest WHERE economy_key = ? AND qty > 0",
+                    (economy_key,),
+                ).fetchall()
+            }
+            listed_ids |= {
+                int(r[0])
+                for r in self.conn.execute(
+                    "SELECT DISTINCT item_id FROM prev_blizzard_lots WHERE economy_key = ?",
+                    (economy_key,),
+                ).fetchall()
+            }
+            for iid in listed_ids:
+                if iid in agg_by_item or iid not in comm_ids:
+                    continue
+                fs_ts = first_seen_map.get(iid)
+                if (
+                    fs_ts is not None
+                    and fs_ts > cutoff_7d
+                    and fs_ts > econ_min_ts + 48 * 3600
+                ):
+                    agg_by_item[iid] = (0, 0.0, 0.0)
+
+        idx_24h_base = bisect_right(win_ts, cutoff_24h - 1)
         vel_tuples: List[Tuple[Any, ...]] = []
-        for r in agg_rows:
-            item_id = int(r["item_id"])
-            raw_7d = int(r["raw_7d"])
-            sum_weighted = float(r["sum_weighted"])
-            est_daily_sold = (sum_weighted / denom_hours) * 24.0
-            est_daily_x1000 = max(0, int(round(est_daily_sold * 1000.0)))
+        for iid in sorted(agg_by_item.keys()):
+            raw_7d, sum_w_7d, sum_w_24h = agg_by_item[iid]
+            is_comm = 1 if iid in comm_ids else 0
+            first_ts = first_seen_map.get(iid, econ_min_ts)
+            is_new = (
+                1
+                if (
+                    econ_span_hours >= 48.0
+                    and first_ts > cutoff_7d
+                    and first_ts > econ_min_ts + 48 * 3600
+                    and (is_comm == 1 or raw_7d >= 5)
+                )
+                else 0
+            )
+            if is_new == 1:
+                idx_first_all = bisect_right(all_win_ts, first_ts)
+                true_obs_count = len(all_win_ts) - idx_first_all
+                true_active_hours = sum(all_win_dt[idx_first_all:])
+                idx_first_v2 = bisect_right(win_ts, first_ts)
+                v2_obs_count = econ_obs_count - idx_first_v2
+                v2_active_hours = sum(win_dt[idx_first_v2:])
+                is_collecting = true_obs_count < 3 or (raw_7d > 0 and v2_obs_count == 0)
+                if is_collecting:
+                    eff_denom_hours = max(12.0, min(24.0, true_active_hours + 6.0))
+                    item_obs_hours = (
+                        max(1, int(round(true_active_hours)))
+                        if true_active_hours > 0.0
+                        else 1
+                    )
+                    est_daily_x1000 = 0
+                    confidence = 0
+                else:
+                    if true_active_hours < 24.0:
+                        full_damped = max(12.0, min(24.0, true_active_hours + 6.0))
+                        if (
+                            first_ts < eff_cutoff
+                            and true_active_hours > 0.0
+                            and v2_active_hours > 0.0
+                        ):
+                            eff_denom_hours = max(
+                                1.0,
+                                v2_active_hours * (full_damped / true_active_hours),
+                            )
+                        else:
+                            eff_denom_hours = full_damped
+                    else:
+                        eff_denom_hours = max(
+                            1.0,
+                            min(max(1.0, econ_total_hours), v2_active_hours),
+                        )
+                    item_obs_hours = max(3, int(round(true_active_hours)))
+                    est_daily_x1000 = max(
+                        0, int(round((sum_w_7d / eff_denom_hours) * 24.0 * 1000.0))
+                    )
+                    confidence = (
+                        3 if item_obs_hours >= 72 else (2 if item_obs_hours >= 24 else 1)
+                    )
+                idx_24 = max(idx_24h_base, idx_first_v2)
+            else:
+                is_collecting = False
+                item_obs_count = econ_obs_count
+                true_active_hours = econ_total_hours
+                eff_denom_hours = max(1.0, econ_total_hours)
+                item_obs_hours = max(1, int(round(econ_total_hours)))
+                est_daily_x1000 = max(
+                    0, int(round((sum_w_7d / eff_denom_hours) * 24.0 * 1000.0))
+                )
+                confidence = (
+                    3
+                    if item_obs_hours >= 72
+                    else (
+                        2
+                        if item_obs_hours >= 24
+                        else (1 if (item_obs_count >= 3 and item_obs_hours >= 3) else 0)
+                    )
+                )
+                idx_24 = idx_24h_base
+
+            obs_24_count = econ_obs_count - idx_24
+            active_24h = sum(win_dt[idx_24:])
+            if active_24h >= 6.0 and obs_24_count >= 3 and not is_collecting:
+                if is_new == 1 and true_active_hours < 24.0:
+                    full_damped_24 = max(12.0, min(24.0, true_active_hours + 6.0))
+                    if first_ts < eff_cutoff and true_active_hours > 0.0:
+                        denom_24h = max(
+                            active_24h,
+                            active_24h * (full_damped_24 / true_active_hours),
+                        )
+                    else:
+                        denom_24h = max(12.0, min(24.0, active_24h + 6.0))
+                else:
+                    denom_24h = active_24h
+                est_24h_x1000 = max(
+                    0, int(round((sum_w_24h / denom_24h) * 24.0 * 1000.0))
+                )
+                has_24h = 1
+            else:
+                est_24h_x1000 = 0
+                has_24h = 0
+
+            denom_hours_x10 = max(10, int(round(eff_denom_hours * 10.0)))
+            flags = (1 if is_comm else 0) | (2 if is_new else 0) | (4 if has_24h else 0)
             vel_tuples.append(
                 (
                     economy_key,
-                    item_id,
+                    iid,
                     est_daily_x1000,
-                    obs_hours,
+                    item_obs_hours,
                     confidence,
                     raw_7d,
                     max_obs_ts,
+                    est_24h_x1000,
+                    denom_hours_x10,
+                    flags,
                 )
             )
 
@@ -924,16 +1317,17 @@ class SnapshotDB:
                 """
                 INSERT OR REPLACE INTO item_velocity (
                     economy_key, item_id, est_daily_x1000,
-                    obs_hours, confidence, raw_7d, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    obs_hours, confidence, raw_7d, updated_at,
+                    est_24h_x1000, denom_hours_x10, flags
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 vel_tuples,
             )
 
         return {
             "velocity_items": len(vel_tuples),
-            "obs_hours": obs_hours,
-            "total_hours": total_hours,
+            "obs_hours": econ_obs_count,
+            "total_hours": econ_total_hours,
         }
 
     def rebuild_velocity(
@@ -956,18 +1350,37 @@ class SnapshotDB:
         economy_key: str,
         snapshot_ts: int,
         lots: Iterable[Any],
+        *,
+        updated_commodities: bool = True,
+        updated_non_commodities: bool = True,
+        comm_snapshot_ts: Optional[int] = None,
+        non_comm_snapshot_ts: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Diff active Blizzard lots against prev_blizzard_lots and update velocity.
 
-        Atomically replaces prev_blizzard_lots for economy_key when snapshot_ts > prev_ts.
-        Records velocity_obs only when 0.25 <= dt_hours <= 6.0.
+        Supports per-half (/auctions vs /commodities) HTTP 304 freshness, wall-clock
+        (min_expiry_ts, max_expiry_ts) bounds, unconditional partial stack shrinks,
+        and ascending commodity front-of-book undercut netting.
         """
         snap_ts = int(snapshot_ts)
-        new_lots_map: Dict[int, Tuple[int, int, int, str]] = {}
+        c_ts = int(comm_snapshot_ts) if comm_snapshot_ts is not None else snap_ts
+        nc_ts = int(non_comm_snapshot_ts) if non_comm_snapshot_ts is not None else snap_ts
+        # When both endpoints refreshed in the same hourly poll with minor Last-Modified
+        # jitter (<15m, e.g. 1-5s apart), align onto snap_ts to avoid splitting one hourly
+        # snapshot into two velocity_windows rows.
+        if (
+            bool(updated_commodities)
+            and bool(updated_non_commodities)
+            and abs(c_ts - nc_ts) < int(VELOCITY_MIN_DT_HOURS * 3600)
+        ):
+            c_ts = snap_ts
+            nc_ts = snap_ts
+
+        new_lots_map: Dict[int, Tuple[int, int, int, str, int]] = {}
         it = iter(lots)
         first = next(it, None)
+        canonical_tl = _CANONICAL_TIME_LEFT
         if first is not None:
-            canonical_tl = _CANONICAL_TIME_LEFT
             if isinstance(first, dict):
                 for lot in chain((first,), it):
                     aid = lot.get("auction_id", 0)
@@ -990,7 +1403,13 @@ class SnapshotDB:
                         if raw_tl in canonical_tl
                         else str(raw_tl or "").strip().upper()
                     )
-                    new_lots_map[aid] = (iid, up, qty, tl)
+                    raw_ic = lot.get("is_commodity")
+                    is_comm = (
+                        (1 if int(raw_ic) != 0 else 0)
+                        if raw_ic is not None
+                        else (1 if qty > 1 else 0)
+                    )
+                    new_lots_map[aid] = (iid, up, qty, tl, is_comm)
             else:
                 for lot in chain((first,), it):
                     aid = lot[0]
@@ -1013,20 +1432,670 @@ class SnapshotDB:
                         if raw_tl in canonical_tl
                         else str(raw_tl or "").strip().upper()
                     )
-                    new_lots_map[aid] = (iid, up, qty, tl)
+                    is_comm = (
+                        (1 if int(lot[5]) != 0 else 0)
+                        if (len(lot) >= 6 and lot[5] is not None)
+                        else (1 if qty > 1 else 0)
+                    )
+                    new_lots_map[aid] = (iid, up, qty, tl, is_comm)
 
         with self.conn:
-            prev_row = self.conn.execute(
-                "SELECT ts FROM prev_blizzard_lots WHERE economy_key = ? LIMIT 1",
+            rows_ts = self.conn.execute(
+                """
+                SELECT is_commodity, MIN(ts), MAX(ts), COUNT(*)
+                FROM prev_blizzard_lots
+                WHERE economy_key = ?
+                GROUP BY is_commodity
+                """,
                 (economy_key,),
-            ).fetchone()
-            prev_ts = (
-                int(prev_row[0])
-                if prev_row is not None and prev_row[0] is not None
-                else None
-            )
+            ).fetchall()
+            table_half_ts: Dict[int, Optional[int]] = {0: None, 1: None}
+            for r_ts in rows_ts:
+                ic_k = 1 if int(r_ts[0]) != 0 else 0
+                table_half_ts[ic_k] = int(r_ts[2]) if r_ts[2] is not None else None
 
-            if prev_ts is not None and snap_ts <= prev_ts:
+            meta_ts_0 = self.get_meta(f"lot_half_ts:{economy_key}:0")
+            meta_ts_1 = self.get_meta(f"lot_half_ts:{economy_key}:1")
+            half_prev_ts_map: Dict[int, Optional[int]] = {
+                0: (
+                    table_half_ts[0]
+                    if table_half_ts[0] is not None
+                    else (int(meta_ts_0) if (meta_ts_0 and meta_ts_0.isdigit()) else None)
+                ),
+                1: (
+                    table_half_ts[1]
+                    if table_half_ts[1] is not None
+                    else (int(meta_ts_1) if (meta_ts_1 and meta_ts_1.isdigit()) else None)
+                ),
+            }
+            if meta_ts_0 is None and meta_ts_1 is None:
+                if half_prev_ts_map[0] is not None and half_prev_ts_map[1] is None:
+                    half_prev_ts_map[1] = half_prev_ts_map[0]
+                elif half_prev_ts_map[1] is not None and half_prev_ts_map[0] is None:
+                    half_prev_ts_map[0] = half_prev_ts_map[1]
+
+            is_unified = (
+                bool(updated_commodities)
+                and bool(updated_non_commodities)
+                and c_ts == nc_ts
+                and half_prev_ts_map[0] == half_prev_ts_map[1]
+            )
+            passes: List[
+                Tuple[
+                    Optional[int],
+                    int,
+                    Optional[int],
+                    Dict[int, Tuple[int, int, int, str, int]],
+                ]
+            ] = []
+            if is_unified:
+                passes.append((None, snap_ts, half_prev_ts_map[0], new_lots_map))
+            else:
+                if updated_non_commodities:
+                    passes.append(
+                        (
+                            0,
+                            nc_ts,
+                            half_prev_ts_map[0],
+                            {aid: v for aid, v in new_lots_map.items() if v[4] == 0},
+                        )
+                    )
+                if updated_commodities:
+                    passes.append(
+                        (
+                            1,
+                            c_ts,
+                            half_prev_ts_map[1],
+                            {aid: v for aid, v in new_lots_map.items() if v[4] == 1},
+                        )
+                    )
+
+            total_obs_items = 0
+            all_comm_iids: Set[int] = set()
+            first_seen_pairs: List[Tuple[str, int, int]] = []
+            any_persisted = False
+            pass_statuses: List[str] = []
+            last_prev_ts: Optional[int] = None
+            last_dt_hours: Optional[float] = None
+            persisted_ts_list: List[int] = []
+
+            for half_filter, eff_ts, prev_ts, half_new_lots in passes:
+                if prev_ts is not None:
+                    last_prev_ts = prev_ts
+                if prev_ts is not None and eff_ts <= prev_ts:
+                    pass_statuses.append("unchanged")
+                    last_dt_hours = 0.0
+                    continue
+
+                half_status = "seeded"
+                half_dt_hours: Optional[float] = None
+                short_skip = False
+                prev_bounds: Dict[int, Tuple[int, int]] = {}
+
+                if prev_ts is not None:
+                    half_dt_hours = (eff_ts - prev_ts) / 3600.0
+                    last_dt_hours = half_dt_hours
+                    if half_dt_hours < VELOCITY_MIN_DT_HOURS:
+                        pass_statuses.append("gap_skipped")
+                        short_skip = True
+                        continue
+                    if VELOCITY_MIN_DT_HOURS <= half_dt_hours <= VELOCITY_MAX_DT_HOURS:
+                        half_status = "diffed"
+                        existing_win = self.conn.execute(
+                            "SELECT dt_hours FROM velocity_windows WHERE economy_key = ? AND ts = ?",
+                            (economy_key, eff_ts),
+                        ).fetchone()
+                        if existing_win is not None and existing_win[0] is not None:
+                            win_dt_hours = float(existing_win[0])
+                        else:
+                            last_win_row = self.conn.execute(
+                                "SELECT MAX(ts) FROM velocity_windows WHERE economy_key = ? AND ts < ?",
+                                (economy_key, eff_ts),
+                            ).fetchone()
+                            if last_win_row is not None and last_win_row[0] is not None:
+                                delta_econ = (eff_ts - int(last_win_row[0])) / 3600.0
+                                win_dt_hours = (
+                                    delta_econ
+                                    if (0.0 < delta_econ <= VELOCITY_MAX_DT_HOURS)
+                                    else half_dt_hours
+                                )
+                            else:
+                                win_dt_hours = half_dt_hours
+                            self.conn.execute(
+                                """
+                                INSERT OR IGNORE INTO velocity_windows (
+                                    economy_key, ts, dt_hours
+                                ) VALUES (?, ?, ?)
+                                """,
+                                (economy_key, eff_ts, win_dt_hours),
+                            )
+                            next_win_row = self.conn.execute(
+                                """
+                                SELECT ts, dt_hours
+                                FROM velocity_windows
+                                WHERE economy_key = ? AND ts > ?
+                                ORDER BY ts ASC
+                                LIMIT 1
+                                """,
+                                (economy_key, eff_ts),
+                            ).fetchone()
+                            if next_win_row is not None and next_win_row[0] is not None:
+                                next_ts = int(next_win_row[0])
+                                next_delta = (next_ts - eff_ts) / 3600.0
+                                if (
+                                    0.0 < next_delta <= VELOCITY_MAX_DT_HOURS
+                                    and next_delta < float(next_win_row[1])
+                                ):
+                                    self.conn.execute(
+                                        """
+                                        UPDATE velocity_windows
+                                        SET dt_hours = ?
+                                        WHERE economy_key = ? AND ts = ?
+                                        """,
+                                        (next_delta, economy_key, next_ts),
+                                    )
+                                    self.conn.execute(
+                                        """
+                                        UPDATE velocity_obs
+                                        SET dt_hours = ?
+                                        WHERE economy_key = ? AND ts = ?
+                                        """,
+                                        (next_delta, economy_key, next_ts),
+                                    )
+
+                        tuple_cur = self.conn.cursor()
+                        tuple_cur.row_factory = None
+                        if half_filter is None:
+                            tuple_cur.execute(
+                                """
+                                SELECT auction_id, item_id, unit_price, qty, time_left,
+                                       is_commodity, min_expiry_ts, max_expiry_ts
+                                FROM prev_blizzard_lots
+                                WHERE economy_key = ?
+                                """,
+                                (economy_key,),
+                            )
+                        else:
+                            tuple_cur.execute(
+                                """
+                                SELECT auction_id, item_id, unit_price, qty, time_left,
+                                       is_commodity, min_expiry_ts, max_expiry_ts
+                                FROM prev_blizzard_lots
+                                WHERE economy_key = ? AND is_commodity = ?
+                                """,
+                                (economy_key, half_filter),
+                            )
+
+                        prev_stats: Dict[int, List[Any]] = {}
+                        prev_stats_get = prev_stats.get
+                        prev_aids: Set[int] = set()
+                        surviving_untouched_min: Dict[int, int] = {}
+                        p_partial_max: Dict[int, int] = {}
+                        comm_iids: Set[int] = set()
+                        vanished_by_item: Dict[int, int] = {}
+                        vanished_get = vanished_by_item.get
+                        partial_shrink_by_item: Dict[int, int] = {}
+                        partial_get = partial_shrink_by_item.get
+                        short_expired_by_item: Dict[int, int] = {}
+                        exp_get = short_expired_by_item.get
+                        vanished_full_lots_by_item: Dict[int, List[Tuple[int, float]]] = {}
+                        half_new_get = half_new_lots.get
+                        bounds_map = _TIME_LEFT_BOUNDS_SEC
+                        ceil_fn = math.ceil
+
+                        for (
+                            aid,
+                            iid,
+                            up,
+                            prev_qty,
+                            raw_tl,
+                            prev_ic,
+                            p_min_e,
+                            p_max_e,
+                        ) in tuple_cur:
+                            prev_tl = (
+                                raw_tl
+                                if raw_tl in canonical_tl
+                                else str(raw_tl or "").strip().upper()
+                            )
+                            if p_min_e <= 0 or p_max_e <= 0:
+                                p_min_e, p_max_e = _initial_expiry_bounds(
+                                    prev_ts, prev_tl, None
+                                )
+                            prev_bounds[aid] = (p_min_e, p_max_e)
+                            prev_aids.add(aid)
+                            if prev_ic == 1:
+                                comm_iids.add(iid)
+
+                            st = prev_stats_get(iid)
+                            if st is None:
+                                prev_stats[iid] = [up, prev_qty, {up: prev_qty}]
+                            else:
+                                if up < st[0]:
+                                    st[0] = up
+                                st[1] += prev_qty
+                                bp = st[2]
+                                bp[up] = bp.get(up, 0) + prev_qty
+
+                            new_entry = half_new_get(aid)
+                            if new_entry is not None and new_entry[2] == prev_qty:
+                                cur_surv = surviving_untouched_min.get(iid)
+                                if cur_surv is None or up < cur_surv:
+                                    surviving_untouched_min[iid] = up
+                            elif new_entry is not None and new_entry[2] < prev_qty:
+                                shrunk = prev_qty - new_entry[2]
+                                partial_shrink_by_item[iid] = partial_get(iid, 0) + shrunk
+                                vanished_by_item[iid] = vanished_get(iid, 0) + shrunk
+                                if up > p_partial_max.get(iid, 0):
+                                    p_partial_max[iid] = up
+                            elif new_entry is None:
+                                if prev_tl == "SHORT" or prev_tl not in bounds_map:
+                                    expiry_factor = 0.0
+                                elif eff_ts <= p_min_e:
+                                    expiry_factor = 1.0
+                                elif eff_ts >= p_max_e:
+                                    expiry_factor = 0.0
+                                else:
+                                    expiry_factor = (p_max_e - eff_ts) / float(
+                                        p_max_e - p_min_e
+                                    )
+
+                                if expiry_factor <= 0.0:
+                                    short_expired_by_item[iid] = (
+                                        exp_get(iid, 0) + prev_qty
+                                    )
+                                else:
+                                    eff_qty = float(prev_qty) * expiry_factor
+                                    elig_raw = int(ceil_fn(eff_qty))
+                                    exp_raw = max(0, prev_qty - elig_raw)
+                                    vanished_by_item[iid] = (
+                                        vanished_get(iid, 0) + elig_raw
+                                    )
+                                    if exp_raw > 0:
+                                        short_expired_by_item[iid] = (
+                                            exp_get(iid, 0) + exp_raw
+                                        )
+                                    vanished_full_lots_by_item.setdefault(iid, []).append(
+                                        (up, eff_qty)
+                                    )
+                        tuple_cur.close()
+
+                        for prev_iid in prev_stats.keys():
+                            first_seen_pairs.append((economy_key, prev_iid, prev_ts))
+
+                        new_stats: Dict[int, List[int]] = {}
+                        new_stats_get = new_stats.get
+                        new_all_price_qty: Dict[int, Dict[int, int]] = {}
+                        newly_posted_price_qty: Dict[int, Dict[int, int]] = {}
+                        vanished_iids = set(vanished_by_item.keys())
+                        for aid, (iid, up, q, _tl, ic) in half_new_lots.items():
+                            if ic == 1:
+                                comm_iids.add(iid)
+                            nst = new_stats_get(iid)
+                            if nst is None:
+                                new_stats[iid] = [up, q]
+                            else:
+                                if up < nst[0]:
+                                    nst[0] = up
+                                nst[1] += q
+                            if iid in vanished_iids:
+                                nap = new_all_price_qty.get(iid)
+                                if nap is None:
+                                    new_all_price_qty[iid] = {up: q}
+                                else:
+                                    nap[up] = nap.get(up, 0) + q
+                                if aid not in prev_aids:
+                                    npp = newly_posted_price_qty.get(iid)
+                                    if npp is None:
+                                        newly_posted_price_qty[iid] = {up: q}
+                                    else:
+                                        npp[up] = npp.get(up, 0) + q
+
+                        all_comm_iids.update(comm_iids)
+
+                        obs_tuples: List[Tuple[Any, ...]] = []
+                        item_flow_stats: Dict[int, Tuple[float, float]] = {}
+                        for iid in sorted(vanished_by_item.keys()):
+                            raw_vanished = vanished_by_item[iid]
+                            prev_min, prev_tot, prev_by_price = prev_stats[iid]
+                            nst = new_stats_get(iid)
+                            new_min = nst[0] if nst is not None else None
+                            new_tot = nst[1] if nst is not None else 0
+                            floor_dir = (
+                                1
+                                if (new_min is None or new_min > prev_min)
+                                else (0 if new_min == prev_min else -1)
+                            )
+                            weighted_sold = float(partial_shrink_by_item.get(iid, 0))
+
+                            if iid in comm_iids:
+                                p_surv = surviving_untouched_min.get(iid)
+                                p_part = p_partial_max.get(iid, 0)
+                                outlier_cap = (
+                                    max(p_part, prev_min * 3)
+                                    if (p_surv is None and prev_min > 0)
+                                    else None
+                                )
+                                front_tiers: Dict[int, float] = {}
+                                for lot_up, eff_qty in vanished_full_lots_by_item.get(
+                                    iid, ()
+                                ):
+                                    if p_surv is not None and lot_up > p_surv:
+                                        continue
+                                    elif outlier_cap is not None and lot_up > outlier_cap:
+                                        continue
+                                    elif p_part > lot_up:
+                                        weighted_sold += eff_qty * 0.95
+                                    elif p_surv is not None and lot_up == p_surv:
+                                        if p_part == lot_up:
+                                            weighted_sold += eff_qty * 0.85
+                                        elif new_min is not None and new_min < lot_up:
+                                            weighted_sold += eff_qty * 0.35
+                                        else:
+                                            weighted_sold += eff_qty * 0.65
+                                    else:
+                                        front_tiers[lot_up] = (
+                                            front_tiers.get(lot_up, 0.0) + eff_qty
+                                        )
+
+                                if front_tiers:
+                                    newly_posted_pref = _prefix_from_price_map(
+                                        newly_posted_price_qty.get(iid, {})
+                                    )
+                                    item_new_pq = new_all_price_qty.get(iid, {})
+                                    p_keys = sorted(item_new_pq.keys())
+                                    if (
+                                        len(p_keys) >= 2
+                                        and new_tot >= 20
+                                        and item_new_pq[p_keys[0]]
+                                        <= min(2, new_tot // 50)
+                                        and p_keys[1]
+                                        >= int(ceil_fn(p_keys[0] * 1.15))
+                                    ):
+                                        eff_new_min: Optional[int] = p_keys[1]
+                                    else:
+                                        eff_new_min = new_min
+
+                                    used_undercut = 0.0
+                                    for lot_up in sorted(front_tiers.keys()):
+                                        v_qty = front_tiers[lot_up]
+                                        cap_price = (
+                                            lot_up
+                                            if (
+                                                new_min == lot_up
+                                                and new_tot >= prev_tot
+                                            )
+                                            else (lot_up - 1)
+                                        )
+                                        cum_undercut = float(
+                                            _qty_at_or_below(
+                                                newly_posted_pref, cap_price
+                                            )
+                                        )
+                                        avail = max(0.0, cum_undercut - used_undercut)
+                                        net_absorbed = max(0.0, v_qty - avail)
+                                        overlap = min(v_qty, avail)
+                                        used_undercut += overlap
+                                        overlap_w = (
+                                            0.15
+                                            if (
+                                                eff_new_min is not None
+                                                and eff_new_min <= int(lot_up * 0.95)
+                                            )
+                                            else 0.55
+                                        )
+                                        weighted_sold += (
+                                            net_absorbed * 0.95 + overlap * overlap_w
+                                        )
+                            else:
+                                base_w = (
+                                    1.00
+                                    if floor_dir == 1
+                                    else (
+                                        0.55
+                                        if floor_dir == 0
+                                        else (0.20 if new_tot >= prev_tot else 0.35)
+                                    )
+                                )
+                                prev_pref = _prefix_from_price_map(prev_by_price)
+                                new_pref = _prefix_from_price_map(
+                                    new_all_price_qty.get(iid, {})
+                                )
+                                new_post_pref = _prefix_from_price_map(
+                                    newly_posted_price_qty.get(iid, {})
+                                )
+                                credited_tier = 0.0
+                                for lot_up, eff_qty in sorted(
+                                    vanished_full_lots_by_item.get(iid, ()),
+                                    key=lambda x: x[0],
+                                ):
+                                    if (
+                                        prev_min > 0
+                                        and lot_up > prev_min * 5
+                                        and new_min is not None
+                                        and new_min <= int(prev_min * 1.5)
+                                    ):
+                                        weighted_sold += eff_qty * 0.20
+                                        continue
+                                    net_drop = max(
+                                        0.0,
+                                        float(
+                                            _qty_at_or_below(prev_pref, lot_up)
+                                            - _qty_at_or_below(new_pref, lot_up)
+                                        ),
+                                    )
+                                    tier_clear_qty = min(
+                                        eff_qty, max(0.0, net_drop - credited_tier)
+                                    )
+                                    credited_tier += tier_clear_qty
+                                    rem_qty = eff_qty - tier_clear_qty
+                                    near_repost = (
+                                        _qty_at_or_below(new_post_pref, lot_up)
+                                        - _qty_at_or_below(
+                                            new_post_pref, int(lot_up * 0.70) - 1
+                                        )
+                                    ) > 0
+                                    lot_base_w = (
+                                        0.20
+                                        if (
+                                            floor_dir == -1
+                                            and (new_tot >= prev_tot or near_repost)
+                                        )
+                                        else base_w
+                                    )
+                                    tier_w = max(
+                                        lot_base_w, VELOCITY_SINGLE_TIER_CLEAR_WEIGHT
+                                    )
+                                    weighted_sold += (
+                                        tier_clear_qty * tier_w + rem_qty * lot_base_w
+                                    )
+
+                            weighted_sold = min(float(raw_vanished), weighted_sold)
+                            item_flow_stats[iid] = (
+                                weighted_sold,
+                                max(0.0, float(raw_vanished) - weighted_sold),
+                            )
+                            obs_tuples.append(
+                                (
+                                    economy_key,
+                                    iid,
+                                    eff_ts,
+                                    win_dt_hours,
+                                    raw_vanished,
+                                    weighted_sold,
+                                    floor_dir,
+                                )
+                            )
+
+                        if obs_tuples:
+                            if half_filter is None:
+                                self.conn.executemany(
+                                    """
+                                    INSERT OR REPLACE INTO velocity_obs (
+                                        economy_key, item_id, ts, dt_hours,
+                                        raw_vanished, weighted_sold, floor_dir
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    obs_tuples,
+                                )
+                            else:
+                                self.conn.executemany(
+                                    """
+                                    INSERT INTO velocity_obs (
+                                        economy_key, item_id, ts, dt_hours,
+                                        raw_vanished, weighted_sold, floor_dir
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                                    ON CONFLICT(economy_key, item_id, ts) DO UPDATE SET
+                                        raw_vanished = velocity_obs.raw_vanished + excluded.raw_vanished,
+                                        weighted_sold = velocity_obs.weighted_sold + excluded.weighted_sold
+                                    """,
+                                    obs_tuples,
+                                )
+                        total_obs_items += len(obs_tuples)
+
+                        from .macro_aggregator import (
+                            SEGMENTS,
+                            classify_item_segments,
+                            load_db2_class_map,
+                        )
+
+                        cmap = load_db2_class_map()
+                        seg_acc: Dict[str, List[float]] = {
+                            s: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] for s in SEGMENTS
+                        }
+                        moving_seen: Dict[str, Set[int]] = {s: set() for s in SEGMENTS}
+                        for aid, (iid, _up, qty, _tl, _ic) in half_new_lots.items():
+                            is_new_lot = aid not in prev_aids
+                            for s in classify_item_segments(iid, cmap):
+                                seg_acc[s][0] += 1.0
+                                if is_new_lot:
+                                    seg_acc[s][2] += float(qty)
+                        for iid, (ws, wc) in item_flow_stats.items():
+                            for s in classify_item_segments(iid, cmap):
+                                seg_acc[s][3] += ws
+                                seg_acc[s][4] += wc
+                                if ws > 0.0:
+                                    moving_seen[s].add(iid)
+                        for iid, exp_q in short_expired_by_item.items():
+                            for s in classify_item_segments(iid, cmap):
+                                seg_acc[s][5] += float(exp_q)
+                        flow_tuples = [
+                            (
+                                economy_key,
+                                eff_ts,
+                                s,
+                                win_dt_hours,
+                                int(seg_acc[s][0]),
+                                len(moving_seen[s]),
+                                int(seg_acc[s][2]),
+                                float(seg_acc[s][3]),
+                                float(seg_acc[s][4]),
+                                int(seg_acc[s][5]),
+                            )
+                            for s in SEGMENTS
+                        ]
+                        if half_filter is None:
+                            self.conn.executemany(
+                                """
+                                INSERT OR REPLACE INTO segment_flow_obs (
+                                    economy_key, ts, segment_key, dt_hours,
+                                    active_lots, moving_items, new_qty, est_sold,
+                                    est_cancelled, short_expired
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                flow_tuples,
+                            )
+                        else:
+                            self.conn.executemany(
+                                """
+                                INSERT INTO segment_flow_obs (
+                                    economy_key, ts, segment_key, dt_hours,
+                                    active_lots, moving_items, new_qty, est_sold,
+                                    est_cancelled, short_expired
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(economy_key, ts, segment_key) DO UPDATE SET
+                                    active_lots = segment_flow_obs.active_lots + excluded.active_lots,
+                                    moving_items = segment_flow_obs.moving_items + excluded.moving_items,
+                                    new_qty = segment_flow_obs.new_qty + excluded.new_qty,
+                                    est_sold = segment_flow_obs.est_sold + excluded.est_sold,
+                                    est_cancelled = segment_flow_obs.est_cancelled + excluded.est_cancelled,
+                                    short_expired = segment_flow_obs.short_expired + excluded.short_expired
+                                """,
+                                flow_tuples,
+                            )
+                    else:
+                        half_status = "gap_skipped"
+
+                pass_statuses.append(half_status)
+                if short_skip:
+                    continue
+
+                if half_filter is None:
+                    self.conn.execute(
+                        "DELETE FROM prev_blizzard_lots WHERE economy_key = ?",
+                        (economy_key,),
+                    )
+                else:
+                    self.conn.execute(
+                        "DELETE FROM prev_blizzard_lots WHERE economy_key = ? AND is_commodity = ?",
+                        (economy_key, half_filter),
+                    )
+
+                if half_new_lots:
+                    lot_rows: List[Tuple[Any, ...]] = []
+                    bounds_map = _TIME_LEFT_BOUNDS_SEC
+                    for aid, (iid, up, qty, tl, is_comm) in half_new_lots.items():
+                        if is_comm == 1:
+                            all_comm_iids.add(iid)
+                        first_seen_pairs.append((economy_key, iid, eff_ts))
+                        if half_status == "diffed":
+                            pb = prev_bounds.get(aid)
+                            if pb is not None:
+                                p_min_e, p_max_e = pb
+                                lb, ub = bounds_map.get(tl, (0, 1800))
+                                min_e = max(p_min_e, eff_ts + lb)
+                                max_e = max(min_e, min(p_max_e, eff_ts + ub))
+                            else:
+                                min_e, max_e = _initial_expiry_bounds(
+                                    eff_ts, tl, prev_ts
+                                )
+                        else:
+                            min_e, max_e = _initial_expiry_bounds(eff_ts, tl, None)
+                        lot_rows.append(
+                            (
+                                economy_key,
+                                aid,
+                                iid,
+                                up,
+                                qty,
+                                tl,
+                                eff_ts,
+                                is_comm,
+                                min_e,
+                                max_e,
+                            )
+                        )
+                    self.conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO prev_blizzard_lots (
+                            economy_key, auction_id, item_id, unit_price, qty,
+                            time_left, ts, is_commodity, min_expiry_ts, max_expiry_ts
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        lot_rows,
+                    )
+
+                if half_filter is None:
+                    self._set_meta_locked(f"lot_half_ts:{economy_key}:0", str(eff_ts))
+                    self._set_meta_locked(f"lot_half_ts:{economy_key}:1", str(eff_ts))
+                else:
+                    self._set_meta_locked(
+                        f"lot_half_ts:{economy_key}:{half_filter}", str(eff_ts)
+                    )
+                any_persisted = True
+                persisted_ts_list.append(eff_ts)
+
+            if not any_persisted:
                 cur_vel = self.conn.execute(
                     "SELECT COUNT(*) AS c, COALESCE(MAX(obs_hours), 0) AS h FROM item_velocity WHERE economy_key = ?",
                     (economy_key,),
@@ -1035,360 +2104,67 @@ class SnapshotDB:
                     "SELECT COUNT(*) AS c FROM prev_blizzard_lots WHERE economy_key = ?",
                     (economy_key,),
                 ).fetchone()
+                status = (
+                    "gap_skipped"
+                    if "gap_skipped" in pass_statuses
+                    else "unchanged"
+                )
                 return {
                     "economy_key": economy_key,
-                    "status": "unchanged",
-                    "prev_ts": prev_ts,
+                    "status": status,
+                    "prev_ts": last_prev_ts,
                     "new_ts": snap_ts,
-                    "dt_hours": 0.0,
+                    "dt_hours": 0.0 if status == "unchanged" else last_dt_hours,
                     "lots_stored": int(cur_lots["c"]),
                     "obs_items": 0,
                     "velocity_items": int(cur_vel["c"]),
-                    "obs_hours": int(cur_vel["h"]),
-                }
-
-            status = "seeded"
-            dt_hours: Optional[float] = None
-            obs_items = 0
-
-            if prev_ts is not None:
-                dt_hours = (snap_ts - prev_ts) / 3600.0
-                if dt_hours < VELOCITY_MIN_DT_HOURS:
-                    # Preserve baseline when interval is < 0.25h so frequent updates
-                    # do not slide prev_blizzard_lots forward and starve diff windows.
-                    cur_vel = self.conn.execute(
-                        "SELECT COUNT(*) AS c, COALESCE(MAX(obs_hours), 0) AS h FROM item_velocity WHERE economy_key = ?",
-                        (economy_key,),
-                    ).fetchone()
-                    cur_lots = self.conn.execute(
-                        "SELECT COUNT(*) AS c FROM prev_blizzard_lots WHERE economy_key = ?",
-                        (economy_key,),
-                    ).fetchone()
-                    return {
-                        "economy_key": economy_key,
-                        "status": "gap_skipped",
-                        "prev_ts": prev_ts,
-                        "new_ts": snap_ts,
-                        "dt_hours": dt_hours,
-                        "lots_stored": int(cur_lots["c"]),
-                        "obs_items": 0,
-                        "velocity_items": int(cur_vel["c"]),
-                        "obs_hours": max(
+                    "obs_hours": (
+                        int(cur_vel["h"])
+                        if status == "unchanged"
+                        else max(
                             int(cur_vel["h"]),
                             self.get_velocity_obs_hours(economy_key, now_ts=snap_ts),
-                        ),
-                    }
-                if VELOCITY_MIN_DT_HOURS <= dt_hours <= VELOCITY_MAX_DT_HOURS:
-                    status = "diffed"
-                    self.conn.execute(
-                        """
-                        INSERT OR REPLACE INTO velocity_windows (
-                            economy_key, ts, dt_hours
-                        ) VALUES (?, ?, ?)
-                        """,
-                        (economy_key, snap_ts, dt_hours),
-                    )
-                    tuple_cur = self.conn.cursor()
-                    tuple_cur.row_factory = None
-                    tuple_cur.execute(
-                        """
-                        SELECT auction_id, item_id, unit_price, qty, time_left
-                        FROM prev_blizzard_lots
-                        WHERE economy_key = ?
-                        """,
-                        (economy_key,),
-                    )
-
-                    allow_medium = dt_hours <= VELOCITY_MEDIUM_MAX_DT_HOURS
-                    # prev_stats[iid] = [min_price, total_qty, {unit_price: qty}]
-                    prev_stats: Dict[int, List[Any]] = {}
-                    prev_stats_get = prev_stats.get
-                    prev_aids: Set[int] = set()
-                    surviving_untouched_min: Dict[int, int] = {}
-                    is_multi_unit_item: Set[int] = set()
-                    vanished_by_item: Dict[int, int] = {}
-                    vanished_get = vanished_by_item.get
-                    partial_shrink_by_item: Dict[int, int] = {}
-                    partial_get = partial_shrink_by_item.get
-                    short_expired_by_item: Dict[int, int] = {}
-                    exp_get = short_expired_by_item.get
-                    vanished_multi_lots_by_item: Dict[int, List[Tuple[int, int]]] = {}
-                    vanished_single_by_item: Dict[int, List[int]] = {}
-                    vanished_single_get = vanished_single_by_item.get
-                    new_lots_get = new_lots_map.get
-
-                    for aid, iid, up, prev_qty, raw_tl in tuple_cur:
-                        prev_aids.add(aid)
-                        if prev_qty > 1:
-                            is_multi_unit_item.add(iid)
-                        st = prev_stats_get(iid)
-                        if st is None:
-                            prev_stats[iid] = [up, prev_qty, {up: prev_qty}]
-                        else:
-                            if up < st[0]:
-                                st[0] = up
-                            st[1] += prev_qty
-                            bp = st[2]
-                            bp[up] = bp.get(up, 0) + prev_qty
-
-                        new_entry = new_lots_get(aid)
-                        if new_entry is not None and new_entry[2] > 1:
-                            is_multi_unit_item.add(iid)
-                        if new_entry is not None and new_entry[2] == prev_qty:
-                            cur_surv = surviving_untouched_min.get(iid)
-                            if cur_surv is None or up < cur_surv:
-                                surviving_untouched_min[iid] = up
-
-                        if raw_tl == "LONG" or raw_tl == "VERY_LONG":
-                            eligible = True
-                        elif raw_tl == "MEDIUM":
-                            eligible = allow_medium
-                        elif raw_tl == "SHORT":
-                            eligible = False
-                        else:
-                            tl = str(raw_tl or "").strip().upper()
-                            eligible = (tl in ("LONG", "VERY_LONG")) or (
-                                tl == "MEDIUM" and allow_medium
-                            )
-
-                        if new_entry is None:
-                            vanished = prev_qty
-                        elif new_entry[2] < prev_qty:
-                            vanished = prev_qty - new_entry[2]
-                        else:
-                            vanished = 0
-
-                        if not eligible:
-                            if vanished > 0:
-                                short_expired_by_item[iid] = exp_get(iid, 0) + vanished
-                            continue
-
-                        if vanished > 0:
-                            vanished_by_item[iid] = vanished_get(iid, 0) + vanished
-                            if new_entry is not None and new_entry[2] < prev_qty:
-                                # Partial stack shrink on existing auction_id: exact sale (w = 1.00)
-                                partial_shrink_by_item[iid] = partial_get(iid, 0) + vanished
-                            elif prev_qty == 1 and vanished == 1:
-                                s_list = vanished_single_get(iid)
-                                if s_list is None:
-                                    vanished_single_by_item[iid] = [up]
-                                else:
-                                    s_list.append(up)
-                            else:
-                                vanished_multi_lots_by_item.setdefault(iid, []).append((up, vanished))
-                    tuple_cur.close()
-
-                    single_iids = (
-                        set(vanished_single_by_item.keys())
-                        if vanished_single_by_item
-                        else None
-                    )
-                    # new_stats[iid] = [min_price, total_qty]
-                    new_stats: Dict[int, List[int]] = {}
-                    new_stats_get = new_stats.get
-                    new_price_qty_by_item: Dict[int, Dict[int, int]] = {}
-                    new_pq_get = new_price_qty_by_item.get
-                    if single_iids is not None:
-                        for iid, up, q, _tl in new_lots_map.values():
-                            nst = new_stats_get(iid)
-                            if nst is None:
-                                new_stats[iid] = [up, q]
-                            else:
-                                if up < nst[0]:
-                                    nst[0] = up
-                                nst[1] += q
-                            if iid in single_iids:
-                                bp = new_pq_get(iid)
-                                if bp is None:
-                                    new_price_qty_by_item[iid] = {up: q}
-                                else:
-                                    bp[up] = bp.get(up, 0) + q
-                    else:
-                        for iid, up, q, _tl in new_lots_map.values():
-                            nst = new_stats_get(iid)
-                            if nst is None:
-                                new_stats[iid] = [up, q]
-                            else:
-                                if up < nst[0]:
-                                    nst[0] = up
-                                nst[1] += q
-
-                    prev_prefix_by_item: Dict[int, Tuple[List[int], List[int]]] = {}
-                    new_prefix_by_item: Dict[int, Tuple[List[int], List[int]]] = {}
-                    if single_iids:
-                        for iid in single_iids:
-                            pst = prev_stats_get(iid)
-                            prev_prefix_by_item[iid] = _prefix_from_price_map(
-                                pst[2] if pst is not None else {}
-                            )
-                            new_prefix_by_item[iid] = _prefix_from_price_map(
-                                new_price_qty_by_item.get(iid, {})
-                            )
-
-                    obs_tuples: List[Tuple[Any, ...]] = []
-                    item_flow_stats: Dict[int, Tuple[float, float]] = {}
-                    for iid in sorted(vanished_by_item.keys()):
-                        raw_vanished = vanished_by_item[iid]
-                        pst = prev_stats_get(iid)
-                        prev_min = pst[0] if pst is not None else 0
-                        prev_tot = pst[1] if pst is not None else 0
-                        nst = new_stats_get(iid)
-                        new_min = nst[0] if nst is not None else None
-                        new_tot = nst[1] if nst is not None else 0
-                        if new_min is None or new_min > prev_min:
-                            floor_dir = 1
-                            base_weight = 1.0
-                        elif new_min == prev_min:
-                            floor_dir = 0
-                            base_weight = 0.55
-                        else:
-                            floor_dir = -1
-                            if new_tot >= prev_tot:
-                                # Seller canceled and undercut-reposted without net supply drop.
-                                base_weight = VELOCITY_CANCEL_REPOST_WEIGHT
-                            else:
-                                base_weight = 0.20
-
-                        # Partial-stack shrinks count 100% as sales (cannot partial cancel/expire in WoW AH).
-                        weighted_sold = float(partial_shrink_by_item.get(iid, 0))
-                        # Apply Commodity FIFO Price-Ceiling Theorem: vanished lots above an untouched
-                        # surviving commodity lot must be cancelled (w = 0).
-                        p_surv = surviving_untouched_min.get(iid) if (iid in is_multi_unit_item) else None
-                        for lot_up, lot_van in vanished_multi_lots_by_item.get(iid) or ():
-                            if p_surv is not None and lot_up > p_surv:
-                                continue
-                            weighted_sold += lot_van * base_weight
-
-                        single_prices = vanished_single_by_item.get(iid)
-                        if single_prices:
-                            prev_pref = prev_prefix_by_item[iid]
-                            new_pref = new_prefix_by_item[iid]
-                            tier_weight = max(
-                                base_weight, VELOCITY_SINGLE_TIER_CLEAR_WEIGHT
-                            )
-                            credited_tier = 0
-                            for lot_price in sorted(single_prices):
-                                if p_surv is not None and lot_price > p_surv:
-                                    continue
-                                prev_tier = _qty_at_or_below(prev_pref, lot_price)
-                                new_tier = _qty_at_or_below(new_pref, lot_price)
-                                net_drop = prev_tier - new_tier
-                                if credited_tier < net_drop:
-                                    weighted_sold += tier_weight
-                                    credited_tier += 1
-                                else:
-                                    weighted_sold += base_weight
-
-                        weighted_sold = min(float(raw_vanished), weighted_sold)
-                        item_flow_stats[iid] = (weighted_sold, max(0.0, float(raw_vanished) - weighted_sold))
-                        obs_tuples.append(
-                            (
-                                economy_key,
-                                iid,
-                                snap_ts,
-                                dt_hours,
-                                raw_vanished,
-                                weighted_sold,
-                                floor_dir,
-                            )
                         )
+                    ),
+                }
 
-                    if obs_tuples:
-                        self.conn.executemany(
-                            """
-                            INSERT OR REPLACE INTO velocity_obs (
-                                economy_key, item_id, ts, dt_hours,
-                                raw_vanished, weighted_sold, floor_dir
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            obs_tuples,
-                        )
-                    obs_items = len(obs_tuples)
+            if first_seen_pairs:
+                self._upsert_item_first_seen_locked(first_seen_pairs)
 
-                    # Persist exact segment flow rollup into segment_flow_obs
-                    from .macro_aggregator import SEGMENTS, classify_item_segments, load_db2_class_map
-
-                    cmap = load_db2_class_map()
-                    seg_acc: Dict[str, List[float]] = {
-                        s: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] for s in SEGMENTS
-                    }  # [active_lots, moving_items, new_qty, est_sold, est_cancelled, short_expired]
-                    moving_seen: Dict[str, Set[int]] = {s: set() for s in SEGMENTS}
-                    for aid, (iid, _up, qty, _tl) in new_lots_map.items():
-                        is_new = aid not in prev_aids
-                        for s in classify_item_segments(iid, cmap):
-                            seg_acc[s][0] += 1.0
-                            if is_new:
-                                seg_acc[s][2] += float(qty)
-                    for iid, (ws, wc) in item_flow_stats.items():
-                        for s in classify_item_segments(iid, cmap):
-                            seg_acc[s][3] += ws
-                            seg_acc[s][4] += wc
-                            if ws > 0.0:
-                                moving_seen[s].add(iid)
-                    for iid, exp_q in short_expired_by_item.items():
-                        for s in classify_item_segments(iid, cmap):
-                            seg_acc[s][5] += float(exp_q)
-                    flow_tuples = [
-                        (
-                            economy_key,
-                            snap_ts,
-                            s,
-                            dt_hours,
-                            int(seg_acc[s][0]),
-                            len(moving_seen[s]),
-                            int(seg_acc[s][2]),
-                            float(seg_acc[s][3]),
-                            float(seg_acc[s][4]),
-                            int(seg_acc[s][5]),
-                        )
-                        for s in SEGMENTS
-                    ]
-                    self.conn.executemany(
-                        """
-                        INSERT OR REPLACE INTO segment_flow_obs (
-                            economy_key, ts, segment_key, dt_hours,
-                            active_lots, moving_items, new_qty, est_sold,
-                            est_cancelled, short_expired
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        flow_tuples,
-                    )
-                else:
-                    status = "gap_skipped"
-
-            # Atomically overwrite prev_blizzard_lots with the single latest snapshot.
-            # new_lots_map deduplicates by auction_id, so plain INSERT is PK-safe after DELETE.
-            self.conn.execute(
-                "DELETE FROM prev_blizzard_lots WHERE economy_key = ?",
-                (economy_key,),
-            )
-            if new_lots_map:
-                self.conn.executemany(
-                    """
-                    INSERT INTO prev_blizzard_lots (
-                        economy_key, auction_id, item_id, unit_price, qty, time_left, ts
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    [
-                        (economy_key, aid, iid, up, qty, tl, snap_ts)
-                        for aid, (iid, up, qty, tl) in new_lots_map.items()
-                    ],
-                )
-
+            rebuild_ts = max(snap_ts, max(persisted_ts_list)) if persisted_ts_list else snap_ts
             rebuilt = self._rebuild_velocity_locked(
                 economy_key=economy_key,
-                now_ts=snap_ts,
+                now_ts=rebuild_ts,
                 window_days=VELOCITY_WINDOW_DAYS,
+                known_comm_ids=all_comm_iids,
             )
+            if is_unified:
+                lots_stored = len(new_lots_map)
+            else:
+                lots_stored = int(
+                    self.conn.execute(
+                        "SELECT COUNT(*) FROM prev_blizzard_lots WHERE economy_key = ?",
+                        (economy_key,),
+                    ).fetchone()[0]
+                )
+
+            if "diffed" in pass_statuses:
+                overall_status = "diffed"
+            elif "seeded" in pass_statuses:
+                overall_status = "seeded"
+            elif "gap_skipped" in pass_statuses:
+                overall_status = "gap_skipped"
+            else:
+                overall_status = "unchanged"
 
         return {
             "economy_key": economy_key,
-            "status": status,
-            "prev_ts": prev_ts,
+            "status": overall_status,
+            "prev_ts": last_prev_ts,
             "new_ts": snap_ts,
-            "dt_hours": dt_hours,
-            "lots_stored": len(new_lots_map),
-            "obs_items": obs_items,
+            "dt_hours": last_dt_hours,
+            "lots_stored": lots_stored,
+            "obs_items": total_obs_items,
             "velocity_items": rebuilt["velocity_items"],
             "obs_hours": rebuilt["obs_hours"],
         }
@@ -1399,7 +2175,8 @@ class SnapshotDB:
         row = self.conn.execute(
             """
             SELECT economy_key, item_id, est_daily_x1000,
-                   obs_hours, confidence, raw_7d, updated_at
+                   obs_hours, confidence, raw_7d, updated_at,
+                   est_24h_x1000, denom_hours_x10, flags
             FROM item_velocity
             WHERE economy_key = ? AND item_id = ?
             """,
@@ -1409,13 +2186,16 @@ class SnapshotDB:
             return None
         d = dict(row)
         d["est_daily_sold"] = int(d["est_daily_x1000"]) / 1000.0
+        d["est_24h_sold"] = int(d["est_24h_x1000"]) / 1000.0
+        d["denom_hours"] = int(d["denom_hours_x10"]) / 10.0
         return d
 
     def get_all_item_velocities(self, economy_key: str) -> List[Dict[str, Any]]:
         rows = self.conn.execute(
             """
             SELECT economy_key, item_id, est_daily_x1000,
-                   obs_hours, confidence, raw_7d, updated_at
+                   obs_hours, confidence, raw_7d, updated_at,
+                   est_24h_x1000, denom_hours_x10, flags
             FROM item_velocity
             WHERE economy_key = ? AND obs_hours > 0
             ORDER BY item_id ASC
@@ -1426,6 +2206,8 @@ class SnapshotDB:
         for r in rows:
             d = dict(r)
             d["est_daily_sold"] = int(d["est_daily_x1000"]) / 1000.0
+            d["est_24h_sold"] = int(d["est_24h_x1000"]) / 1000.0
+            d["denom_hours"] = int(d["denom_hours_x10"]) / 10.0
             out.append(d)
         return out
 
@@ -1435,7 +2217,7 @@ class SnapshotDB:
         now_ts: Optional[int] = None,
         window_days: int = VELOCITY_WINDOW_DAYS,
     ) -> int:
-        """Return total distinct valid Blizzard diff hours in the trailing 7d window."""
+        """Return total distinct valid Blizzard diff hours in the active 7d/v2 window."""
         if now_ts is None:
             max_row = self.conn.execute(
                 """
@@ -1453,7 +2235,9 @@ class SnapshotDB:
             ref_ts = max(int(time.time()), int(max_row["max_ts"]))
         else:
             ref_ts = int(now_ts)
-        cutoff_7d = ref_ts - int(window_days) * 86400
+        _, eff_cutoff = self._resolve_velocity_cutoff(
+            economy_key=economy_key, ref_ts=ref_ts, window_days=window_days
+        )
         row = self.conn.execute(
             """
             SELECT COUNT(DISTINCT ts) AS c
@@ -1463,9 +2247,57 @@ class SnapshotDB:
                 SELECT ts FROM velocity_windows WHERE economy_key = ? AND ts >= ?
             )
             """,
-            (economy_key, cutoff_7d, economy_key, cutoff_7d),
+            (economy_key, eff_cutoff, economy_key, eff_cutoff),
         ).fetchone()
         return int(row["c"]) if row is not None else 0
+
+    def get_velocity_total_hours(
+        self,
+        economy_key: str,
+        now_ts: Optional[int] = None,
+        window_days: int = VELOCITY_WINDOW_DAYS,
+    ) -> float:
+        """Return summed elapsed hours of valid Blizzard diff windows in the active 7d/v2 window."""
+        if now_ts is None:
+            max_row = self.conn.execute(
+                """
+                SELECT MAX(ts) AS max_ts
+                FROM (
+                    SELECT ts FROM velocity_obs WHERE economy_key = ?
+                    UNION ALL
+                    SELECT ts FROM velocity_windows WHERE economy_key = ?
+                )
+                """,
+                (economy_key, economy_key),
+            ).fetchone()
+            if max_row is None or max_row["max_ts"] is None:
+                return 0.0
+            ref_ts = max(int(time.time()), int(max_row["max_ts"]))
+        else:
+            ref_ts = int(now_ts)
+        _, eff_cutoff = self._resolve_velocity_cutoff(
+            economy_key=economy_key, ref_ts=ref_ts, window_days=window_days
+        )
+        row = self.conn.execute(
+            """
+            SELECT COALESCE(SUM(dt_hours), 0.0) AS total_h
+            FROM (
+                SELECT ts, MAX(dt_hours) AS dt_hours
+                FROM (
+                    SELECT ts, dt_hours FROM velocity_obs WHERE economy_key = ? AND ts >= ?
+                    UNION ALL
+                    SELECT ts, dt_hours FROM velocity_windows WHERE economy_key = ? AND ts >= ?
+                )
+                GROUP BY ts
+            )
+            """,
+            (economy_key, eff_cutoff, economy_key, eff_cutoff),
+        ).fetchone()
+        return (
+            float(row["total_h"])
+            if row is not None and row["total_h"] is not None
+            else 0.0
+        )
 
     def rebuild_heatmaps(
         self,
@@ -2409,6 +3241,9 @@ class SnapshotDB:
             for econ in sorted(affected):
                 self._set_meta_locked(f"heatmap_mode:{econ}", "dirty")
                 self._set_meta_locked(f"historical_synced:{econ}", "")
+            self._upsert_item_first_seen_locked(
+                (str(r[0]), int(r[1]), int(r[2])) for r in clean_rows
+            )
 
         if self.conn.in_transaction:
             _run()
@@ -2437,7 +3272,8 @@ class SnapshotDB:
         cur.execute(
             """
             SELECT economy_key, item_id, est_daily_x1000,
-                   obs_hours, confidence, raw_7d, updated_at
+                   obs_hours, confidence, raw_7d, updated_at,
+                   est_24h_x1000, denom_hours_x10, flags
             FROM item_velocity
             ORDER BY economy_key ASC, item_id ASC
             """
@@ -2451,8 +3287,34 @@ class SnapshotDB:
                 int(confidence),
                 int(raw_7d),
                 int(updated_at),
+                int(est_24h_x1000),
+                int(denom_hours_x10),
+                int(flags),
             ]
-            for econ, iid, est_daily_x1000, obs_hours, confidence, raw_7d, updated_at in cur.fetchall()
+            for (
+                econ,
+                iid,
+                est_daily_x1000,
+                obs_hours,
+                confidence,
+                raw_7d,
+                updated_at,
+                est_24h_x1000,
+                denom_hours_x10,
+                flags,
+            ) in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT economy_key, item_id, first_ts
+            FROM item_first_seen
+            ORDER BY economy_key ASC, item_id ASC
+            """
+        )
+        first_seen_rows = [
+            [str(econ), int(iid), int(first_ts)]
+            for econ, iid, first_ts in cur.fetchall()
         ]
 
         cur.execute(
@@ -2505,6 +3367,7 @@ class SnapshotDB:
             "item_depth": depth_rows,
             "item_velocity": vel_rows,
             "velocity_windows": win_rows,
+            "item_first_seen": first_seen_rows,
             "latest_only_economies": latest_only_econs,
             "latest_only": latest_only_rows,
         }
@@ -2542,7 +3405,7 @@ class SnapshotDB:
             depth_econs.add(econ)
             depth_tuples.append((econ, iid, ts, tiers_json))
 
-        vel_tuples: List[Tuple[str, int, int, int, int, int, int]] = []
+        vel_tuples: List[Tuple[str, int, int, int, int, int, int, int, int, int]] = []
         vel_econs: Set[str] = set(declared_econs)
         for entry in payload.get("item_velocity") or []:
             if isinstance(entry, dict):
@@ -2553,6 +3416,9 @@ class SnapshotDB:
                 conf = int(entry.get("confidence", 0) or 0)
                 raw_7d = int(entry.get("raw_7d", 0) or 0)
                 upd = int(entry.get("updated_at", 0) or 0)
+                est_24h = int(entry.get("est_24h_x1000", 0) or 0)
+                denom_x10 = int(entry.get("denom_hours_x10", 0) or 0)
+                flags = int(entry.get("flags", 0) or 0)
             elif isinstance(entry, (list, tuple)) and len(entry) >= 7:
                 econ = str(entry[0]).strip()
                 iid = int(entry[1])
@@ -2561,12 +3427,33 @@ class SnapshotDB:
                 conf = int(entry[4])
                 raw_7d = int(entry[5])
                 upd = int(entry[6])
+                est_24h = int(entry[7]) if len(entry) >= 8 else 0
+                denom_x10 = int(entry[8]) if len(entry) >= 9 else 0
+                flags = int(entry[9]) if len(entry) >= 10 else 0
             else:
                 continue
             if not econ or iid <= 0:
                 continue
             vel_econs.add(econ)
-            vel_tuples.append((econ, iid, est, obs_h, conf, raw_7d, upd))
+            vel_tuples.append(
+                (econ, iid, est, obs_h, conf, raw_7d, upd, est_24h, denom_x10, flags)
+            )
+
+        fs_tuples: List[Tuple[str, int, int]] = []
+        for entry in payload.get("item_first_seen") or []:
+            if isinstance(entry, dict):
+                econ = str(entry.get("economy_key", "")).strip()
+                iid = int(entry.get("item_id", 0) or 0)
+                fts = int(entry.get("first_ts", 0) or 0)
+            elif isinstance(entry, (list, tuple)) and len(entry) >= 3:
+                econ = str(entry[0]).strip()
+                iid = int(entry[1])
+                fts = int(entry[2])
+            else:
+                continue
+            if not econ or iid <= 0 or fts <= 0:
+                continue
+            fs_tuples.append((econ, iid, fts))
 
         win_tuples: List[Tuple[str, int, float]] = []
         win_econs: Set[str] = set(declared_econs)
@@ -2648,11 +3535,15 @@ class SnapshotDB:
                     """
                     INSERT OR REPLACE INTO item_velocity (
                         economy_key, item_id, est_daily_x1000,
-                        obs_hours, confidence, raw_7d, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        obs_hours, confidence, raw_7d, updated_at,
+                        est_24h_x1000, denom_hours_x10, flags
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     vel_tuples,
                 )
+
+            if fs_tuples:
+                self._upsert_item_first_seen_locked(fs_tuples)
 
             for econ in sorted(win_econs):
                 self.conn.execute(

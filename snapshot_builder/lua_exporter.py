@@ -419,7 +419,10 @@ def _format_velocity_entry(vel: Dict[str, Any]) -> str:
         f"{b32(int(vel['est_daily_x1000']))},"
         f"{b32(int(vel['obs_hours']))},"
         f"{b32(int(vel['confidence']))},"
-        f"{b32(int(vel['raw_7d']))}"
+        f"{b32(int(vel['raw_7d']))},"
+        f"{b32(int(vel.get('est_24h_x1000', 0) or 0))},"
+        f"{b32(int(vel.get('denom_hours_x10', 0) or 0))},"
+        f"{b32(int(vel.get('flags', 0) or 0))}"
     )
 
 
@@ -999,6 +1002,9 @@ def export_snapshot_lua(
             )
             velocity_entries = [_format_velocity_entry(v) for v in ordered_vel]
             velocity_obs_hours = db.get_velocity_obs_hours(econ, now_ts=ref_ts)
+            velocity_total_hours_x10 = max(
+                0, int(round(db.get_velocity_total_hours(econ, now_ts=ref_ts) * 10.0))
+            )
         else:
             hist24_entries = []
             hist7d_entries = []
@@ -1008,6 +1014,7 @@ def export_snapshot_lua(
             depth_entries = []
             velocity_entries = []
             velocity_obs_hours = 0
+            velocity_total_hours_x10 = 0
 
         macro_line = ""
         if is_full_history:
@@ -1033,7 +1040,9 @@ def export_snapshot_lua(
                 f"hist7dCount={len(hist7d_entries)},"
                 f"depthCount={len(depth_entries)},"
                 f"velocityCount={len(velocity_entries)},"
-                f"velocityObsHours={velocity_obs_hours}}}"
+                f"velocityObsHours={velocity_obs_hours},"
+                f"velocityTotalHoursX10={max(velocity_total_hours_x10, 9999)},"
+                f"velocityTruncated=false}}"
             ),
         )
 
@@ -1065,6 +1074,8 @@ def export_snapshot_lua(
                 "depth_entries": depth_entries,
                 "velocity_entries": velocity_entries,
                 "velocity_obs_hours": velocity_obs_hours,
+                "velocity_total_hours_x10": velocity_total_hours_x10,
+                "velocity_total_entries": len(velocity_entries),
                 "depth_lines": [],
                 "depth_count": 0,
                 "velocity_lines": [],
@@ -1138,6 +1149,11 @@ def export_snapshot_lua(
     for plan in econ_plans:
         econ = plan["econ"]
         if plan["emit_economy"]:
+            vel_trunc = (
+                "true"
+                if (plan["velocity_count"] < plan["velocity_total_entries"])
+                else "false"
+            )
             meta_payload = (
                 f'return {{v=1,updatedAt={plan["updated_at"]},'
                 f'source="{_lua_escape_quoted(plan["source"])}",'
@@ -1148,7 +1164,9 @@ def export_snapshot_lua(
                 f'hist7dCount={plan["hist7d_count"]},'
                 f'depthCount={plan["depth_count"]},'
                 f'velocityCount={plan["velocity_count"]},'
-                f'velocityObsHours={plan["velocity_obs_hours"]}}}'
+                f'velocityObsHours={plan["velocity_obs_hours"]},'
+                f'velocityTotalHoursX10={plan["velocity_total_hours_x10"]},'
+                f'velocityTruncated={vel_trunc}}}'
             )
             body_parts.append(_wrap_call("META", econ, meta_payload))
             body_parts.extend(plan["latest_lines"])
@@ -1169,6 +1187,8 @@ def export_snapshot_lua(
             "depth_count": plan["depth_count"],
             "velocity_count": plan["velocity_count"],
             "velocity_obs_hours": plan["velocity_obs_hours"],
+            "velocity_total_hours_x10": plan["velocity_total_hours_x10"],
+            "velocity_truncated": plan["velocity_count"] < plan["velocity_total_entries"],
             "heat24_count": plan["heat24_count"],
             "heatmap_count": plan["heatmap_count"],
         }
