@@ -986,7 +986,7 @@ class SnapshotDB:
         ref_ts: int,
         window_days: int = VELOCITY_WINDOW_DAYS,
     ) -> Tuple[int, int]:
-        """Return (cutoff_7d, eff_cutoff), activating velocity_v2_min_ts once >=3 v2 diffs exist."""
+        """Return (cutoff_7d, eff_cutoff), activating velocity_v2_min_ts once >=1 v2 diff exists."""
         cutoff_7d = int(ref_ts) - int(window_days) * 86400
         raw_v2 = self.get_meta("velocity_v2_min_ts")
         try:
@@ -1006,7 +1006,7 @@ class SnapshotDB:
                 (economy_key, v2_min_ts, economy_key, v2_min_ts),
             ).fetchone()
             post_v2_count = int(row["c"]) if row is not None else 0
-            if post_v2_count >= 3:
+            if post_v2_count >= 1:
                 return cutoff_7d, v2_min_ts
         return cutoff_7d, cutoff_7d
 
@@ -1210,83 +1210,27 @@ class SnapshotDB:
                 else 0
             )
             if is_new == 1:
-                idx_first_all = bisect_right(all_win_ts, first_ts)
-                true_obs_count = len(all_win_ts) - idx_first_all
-                true_active_hours = sum(all_win_dt[idx_first_all:])
                 idx_first_v2 = bisect_right(win_ts, first_ts)
-                v2_obs_count = econ_obs_count - idx_first_v2
-                v2_active_hours = sum(win_dt[idx_first_v2:])
-                is_collecting = true_obs_count < 3 or (raw_7d > 0 and v2_obs_count == 0)
-                if is_collecting:
-                    eff_denom_hours = max(12.0, min(24.0, true_active_hours + 6.0))
-                    item_obs_hours = (
-                        max(1, int(round(true_active_hours)))
-                        if true_active_hours > 0.0
-                        else 1
-                    )
-                    est_daily_x1000 = 0
-                    confidence = 0
-                else:
-                    if true_active_hours < 24.0:
-                        full_damped = max(12.0, min(24.0, true_active_hours + 6.0))
-                        if (
-                            first_ts < eff_cutoff
-                            and true_active_hours > 0.0
-                            and v2_active_hours > 0.0
-                        ):
-                            eff_denom_hours = max(
-                                1.0,
-                                v2_active_hours * (full_damped / true_active_hours),
-                            )
-                        else:
-                            eff_denom_hours = full_damped
-                    else:
-                        eff_denom_hours = max(
-                            1.0,
-                            min(max(1.0, econ_total_hours), v2_active_hours),
-                        )
-                    item_obs_hours = max(3, int(round(true_active_hours)))
-                    est_daily_x1000 = max(
-                        0, int(round((sum_w_7d / eff_denom_hours) * 24.0 * 1000.0))
-                    )
-                    confidence = (
-                        3 if item_obs_hours >= 72 else (2 if item_obs_hours >= 24 else 1)
-                    )
+                tracked_hours = sum(win_dt[idx_first_v2:])
                 idx_24 = max(idx_24h_base, idx_first_v2)
             else:
-                is_collecting = False
-                item_obs_count = econ_obs_count
-                true_active_hours = econ_total_hours
-                eff_denom_hours = max(1.0, econ_total_hours)
-                item_obs_hours = max(1, int(round(econ_total_hours)))
-                est_daily_x1000 = max(
-                    0, int(round((sum_w_7d / eff_denom_hours) * 24.0 * 1000.0))
-                )
-                confidence = (
-                    3
-                    if item_obs_hours >= 72
-                    else (
-                        2
-                        if item_obs_hours >= 24
-                        else (1 if (item_obs_count >= 3 and item_obs_hours >= 3) else 0)
-                    )
-                )
+                tracked_hours = econ_total_hours
                 idx_24 = idx_24h_base
 
-            obs_24_count = econ_obs_count - idx_24
+            eff_denom_hours = max(24.0, tracked_hours)
+            item_obs_hours = (
+                max(1, int(round(tracked_hours))) if tracked_hours > 0.0 else 1
+            )
+            est_daily_x1000 = max(
+                0, int(round((sum_w_7d / eff_denom_hours) * 24.0 * 1000.0))
+            )
+            confidence = (
+                3 if item_obs_hours >= 72 else (2 if item_obs_hours >= 24 else 1)
+            )
+
             active_24h = sum(win_dt[idx_24:])
-            if active_24h >= 6.0 and obs_24_count >= 3 and not is_collecting:
-                if is_new == 1 and true_active_hours < 24.0:
-                    full_damped_24 = max(12.0, min(24.0, true_active_hours + 6.0))
-                    if first_ts < eff_cutoff and true_active_hours > 0.0:
-                        denom_24h = max(
-                            active_24h,
-                            active_24h * (full_damped_24 / true_active_hours),
-                        )
-                    else:
-                        denom_24h = max(12.0, min(24.0, active_24h + 6.0))
-                else:
-                    denom_24h = active_24h
+            if tracked_hours > 24.0 and active_24h >= 20.0:
+                denom_24h = max(24.0, active_24h)
                 est_24h_x1000 = max(
                     0, int(round((sum_w_24h / denom_24h) * 24.0 * 1000.0))
                 )

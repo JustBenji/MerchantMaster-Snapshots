@@ -815,19 +815,19 @@ class TestVelocityAndDepth(unittest.TestCase):
                 self.assertEqual(obs_rows[400]["floor_dir"], 1)
                 self.assertAlmostEqual(obs_rows[400]["weighted_sold"], 1.9)
 
-                # Check 7d item_velocity after 1h observation (total_hours=1.0 -> *24)
+                # Check 7d item_velocity after 1h observation (Day-1 floor denom=24.0h -> direct cumulative sold)
                 v100 = db.get_item_velocity("Normal-Horde", 100)
-                self.assertEqual(v100["est_daily_x1000"], 163200)  # 6.8 * 24 * 1000
+                self.assertEqual(v100["est_daily_x1000"], 6800)   # 6.8 / max(24, 1) * 24 = 6.8
                 self.assertEqual(v100["obs_hours"], 1)
-                self.assertEqual(v100["confidence"], 0)
+                self.assertEqual(v100["confidence"], 1)
                 self.assertEqual(v100["raw_7d"], 7)
 
                 v200 = db.get_item_velocity("Normal-Horde", 200)
-                self.assertEqual(v200["est_daily_x1000"], 156000)  # 6.5 * 24 * 1000
+                self.assertEqual(v200["est_daily_x1000"], 6500)   # 6.5
                 v300 = db.get_item_velocity("Normal-Horde", 300)
-                self.assertEqual(v300["est_daily_x1000"], 84000)   # 3.5 * 24 * 1000
+                self.assertEqual(v300["est_daily_x1000"], 3500)   # 3.5
                 v400 = db.get_item_velocity("Normal-Horde", 400)
-                self.assertEqual(v400["est_daily_x1000"], 45600)   # 1.9 * 24 * 1000
+                self.assertEqual(v400["est_daily_x1000"], 1900)   # 1.9
 
                 # 3) Duplicate / older timestamp must not touch velocity_obs or prev_blizzard_lots
                 r_dup = db.record_blizzard_lots("Normal-Horde", t1, [])
@@ -849,11 +849,11 @@ class TestVelocityAndDepth(unittest.TestCase):
                 self.assertEqual(r2["obs_items"], 1)
                 self.assertEqual(r2["obs_hours"], 2)  # total_hours = 1.0 + 0.5 = 1.5
                 v500 = db.get_item_velocity("Normal-Horde", 500)
-                # weighted_sold = 6 * 0.95 = 5.7; est_daily = (5.7 / 1.5) * 24 = 91.2 -> 91200
-                self.assertEqual(v500["est_daily_x1000"], 91200)
+                # weighted_sold = 6 * 0.95 = 5.7; Day-1 denominator = max(24, 1.5) -> 5.7 -> 5700
+                self.assertEqual(v500["est_daily_x1000"], 5700)
                 self.assertEqual(v500["raw_7d"], 6)
-                # Item 100 now divides by total_hours = 1.5 -> (6.8 / 1.5) * 24 = 108.8 -> 108800
-                self.assertEqual(db.get_item_velocity("Normal-Horde", 100)["est_daily_x1000"], 108800)
+                # Item 100 remains 6.8 -> 6800 on Day 1
+                self.assertEqual(db.get_item_velocity("Normal-Horde", 100)["est_daily_x1000"], 6800)
 
                 # 5) Long PC-off gap (dt_hours = 8.0 > 6.0): replaces prev_blizzard_lots, zero new obs!
                 t3 = t2 + 8 * 3600
@@ -919,8 +919,8 @@ class TestVelocityAndDepth(unittest.TestCase):
                 self.assertEqual(v12["obs_hours"], 12)
                 self.assertEqual(v12["confidence"], 1)
                 self.assertEqual(v12["raw_7d"], 24)
-                # (12 * 1.1 / 12.0) * 24 = 26.4 -> 26400
-                self.assertEqual(v12["est_daily_x1000"], 26400)
+                # (12 * 1.1 / max(24.0, 12.0)) * 24 = 13.2 -> 13200
+                self.assertEqual(v12["est_daily_x1000"], 13200)
 
                 # Add 36 more hourly obs (total 48 in 7d) + 1 obs 10d old + 1 obs 35d old
                 with db.conn:
@@ -1097,10 +1097,10 @@ class TestVelocityAndDepth(unittest.TestCase):
                 self.assertEqual(r2["obs_items"], 0)
                 self.assertEqual(r2["obs_hours"], 2)
                 self.assertEqual(db.get_velocity_obs_hours("Normal-Horde", now_ts=t2), 2)
-                # Item 10504 now divides 1.05 across 2.0 observed hours -> (1.05/2)*24 = 12.6/day
+                # Item 10504 builds Day-1 cumulative rate: 1.05 / max(1 day, 2h) = 1.05/day
                 v10504 = db.get_item_velocity("Normal-Horde", 10504)
                 self.assertEqual(v10504["obs_hours"], 2)
-                self.assertEqual(v10504["est_daily_x1000"], 12600)
+                self.assertEqual(v10504["est_daily_x1000"], 1050)
 
     def test_record_blizzard_lots_dict_tuple_dedup_and_time_left_fastpath(self) -> None:
         t0 = 1_795_500_000
@@ -1545,9 +1545,10 @@ for rec in string.gmatch(byTag["VELOCITY"], "[^;]+") do
         flags = decodeB32(fl),
     }
 end
-assert(vel[13468].estDailyX1000 == 72000 and vel[13468].obsHours == 1 and vel[13468].confidence == 0 and vel[13468].raw7d == 3)
-assert(vel[13468].denomHoursX10 == 10 and vel[13468].flags == 1)
-assert(vel[55555].estDailyX1000 == 24000 and vel[55555].obsHours == 1 and vel[55555].confidence == 0 and vel[55555].raw7d == 1)
+assert(vel[13468].estDailyX1000 == 3000 and vel[13468].obsHours == 1 and vel[13468].confidence == 1 and vel[13468].raw7d == 3)
+assert(vel[13468].denomHoursX10 == 240 and vel[13468].flags == 1)
+assert(vel[55555].estDailyX1000 == 1000 and vel[55555].obsHours == 1 and vel[55555].confidence == 1 and vel[55555].raw7d == 1)
+assert(vel[55555].denomHoursX10 == 240)
 assert(meta.velocityTotalHoursX10 == 10 and meta.velocityTruncated == false)
 print("LUA51_DEPTH_VELOCITY_OK")
 """,
@@ -2603,7 +2604,7 @@ class TestSchedulerAndCLI(unittest.TestCase):
             self.assertIn("Order-Book Depth (top 3 tiers", out)
             self.assertIn("Tier 1: 83191c (8g 31s 91c) x 2", out)
             self.assertIn("Tier 3: 90000c (9g 00s 00c) x 5", out)
-            self.assertIn("Sales Velocity (7d rolling): estDailySold=72.000/day | raw7d=3 | obsHours=1 | confidence=0/3", out)
+            self.assertIn("Sales Velocity (7d rolling): estDailySold=3.000/day | raw7d=3 | obsHours=1 | confidence=1/3", out)
 
     def test_noop_sync_skips_rebuild_and_export_on_http_304(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3605,26 +3606,28 @@ class TestSalesPerDayV2(unittest.TestCase):
 
                 v_new = db.get_item_velocity("Normal-Horde", 274273)
                 self.assertEqual(v_new["obs_hours"], 15)
-                self.assertEqual(v_new["denom_hours_x10"], 210)  # max(12, min(24, 15+6)) = 21.0h
+                self.assertEqual(v_new["denom_hours_x10"], 240)  # max(24.0, 15.0) = 24.0h
                 self.assertEqual(v_new["confidence"], 1)
-                self.assertEqual(v_new["flags"], 7)  # is_comm(1) | is_new(2) | has_24h(4)
-                self.assertEqual(v_new["est_daily_x1000"], int(round((63.0 / 21.0) * 24.0 * 1000.0)))
-                self.assertEqual(v_new["est_24h_x1000"], v_new["est_daily_x1000"])
+                self.assertEqual(v_new["flags"], 3)  # is_comm(1) | is_new(2); has_24h=0 under 24h
+                self.assertEqual(v_new["est_daily_x1000"], 63000)  # 63.0 / max(1d, 15h/24) = 63.0/d
+                self.assertEqual(v_new["est_24h_x1000"], 0)
 
-                v_collect = db.get_item_velocity("Normal-Horde", 274299)
-                self.assertEqual(v_collect["est_daily_x1000"], 0)
-                self.assertEqual(v_collect["confidence"], 0)
-                self.assertEqual(v_collect["flags"] & 4, 0)  # has_24h == 0
+                v_build = db.get_item_velocity("Normal-Horde", 274299)
+                self.assertEqual(v_build["est_daily_x1000"], 9500)  # builds Day 1 immediately: 9.5/d
+                self.assertEqual(v_build["confidence"], 1)
+                self.assertEqual(v_build["denom_hours_x10"], 240)
+                self.assertEqual(v_build["flags"] & 4, 0)  # has_24h == 0
 
                 v_zero_new = db.get_item_velocity("Normal-Horde", 274298)
                 self.assertIsNotNone(v_zero_new)
                 self.assertEqual(v_zero_new["raw_7d"], 0)
                 self.assertEqual(v_zero_new["est_daily_x1000"], 0)
                 self.assertEqual(v_zero_new["obs_hours"], 10)
-                self.assertEqual(v_zero_new["denom_hours_x10"], 160)
+                self.assertEqual(v_zero_new["denom_hours_x10"], 240)
+                self.assertEqual(v_zero_new["confidence"], 1)
                 self.assertEqual(v_zero_new["flags"] & 3, 3)
 
-            # 2) Test <3 obs gate specifically with 2 polls 1.6h apart (active_hours = 3.2h, obs_count = 2 < 3)
+            # 2) Test 2 polls 1.6h apart (3.2h tracked) -> builds Day 1 immediately (no 3h hiding!)
             with SnapshotDB(tmp_path / "v2_two_polls.sqlite3") as db:
                 t_e0 = base_ts
                 with db.conn:
@@ -3649,11 +3652,12 @@ class TestSalesPerDayV2(unittest.TestCase):
                     )
                 db.rebuild_velocity("Normal-Horde", now_ts=t_p2)
                 v_two = db.get_item_velocity("Normal-Horde", 274276)
-                self.assertEqual(v_two["est_daily_x1000"], 0)
-                self.assertEqual(v_two["confidence"], 0)
+                self.assertEqual(v_two["est_daily_x1000"], 4750)  # 4.75 sold so far on Day 1
+                self.assertEqual(v_two["denom_hours_x10"], 240)
+                self.assertEqual(v_two["confidence"], 1)
 
-            # 3) Test v1 -> v2 migration setting velocity_v2_min_ts and cutover activating at >= 3 post-cutover windows
-            # on a mature >=48h DB, keeping is_new, <3-diff gating, diurnal damping, and <7d zero-vanish union intact!
+            # 3) Test v1 -> v2 migration setting velocity_v2_min_ts and cutover activating immediately at >= 1 post-cutover window
+            # on a mature >=48h DB, keeping is_new, immediate Day-1 build-up, and <7d zero-vanish union intact!
             cut_path = tmp_path / "v1_cutover.sqlite3"
             raw = sqlite3.connect(str(cut_path))
             raw.executescript(
@@ -3716,23 +3720,23 @@ class TestSalesPerDayV2(unittest.TestCase):
                         "INSERT OR REPLACE INTO prev_blizzard_lots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         ("Normal-Horde", 801, 274274, 28000, 10, "LONG", ts4, 1, ts4 + 7200, ts4 + 43200),
                     )
-                    # Add 2 post-v2 windows (< 3) -> still uses full 7d window (74 windows total)
+                    # Cutover activates immediately at >=1 post-v2 window -> excludes pre-upgrade 0.05x rows!
                     for ts in (ts3, ts4):
                         db.conn.execute("INSERT INTO velocity_windows VALUES (?, ?, ?)", ("Normal-Horde", ts, 1.0))
                         db.conn.execute("INSERT INTO velocity_obs VALUES (?, ?, ?, ?, ?, ?, ?)", ("Normal-Horde", 13511, ts, 1.0, 20, 20.0, 1))
                         db.conn.execute("INSERT INTO velocity_obs VALUES (?, ?, ?, ?, ?, ?, ?)", ("Normal-Horde", 274274, ts, 1.0, 5, 4.2, 1))
                 db.rebuild_velocity("Normal-Horde", now_ts=ts4)
-                self.assertEqual(db.get_velocity_obs_hours("Normal-Horde", now_ts=ts4), 74)
-                v_pre = db.get_item_velocity("Normal-Horde", 13511)
-                self.assertEqual(v_pre["raw_7d"], 240)
+                self.assertEqual(db.get_velocity_obs_hours("Normal-Horde", now_ts=ts4), 2)
+                v_cut2 = db.get_item_velocity("Normal-Horde", 13511)
+                self.assertEqual(v_cut2["raw_7d"], 40)
+                self.assertEqual(v_cut2["est_daily_x1000"], 40000)  # 40 sold so far on Day 1
 
-                # Add 3rd post-v2 window (>= 3) -> cutover activates, excluding pre-upgrade 0.05x rows,
-                # while mature econ_span_hours >= 48h preserves is_new, <3-diff gate, damping, and zero-vanish union!
+                # Add 3rd post-v2 window (3h tracked post-cutover)
                 with db.conn:
                     db.conn.execute("INSERT INTO velocity_windows VALUES (?, ?, ?)", ("Normal-Horde", ts5, 1.0))
                     db.conn.execute("INSERT INTO velocity_obs VALUES (?, ?, ?, ?, ?, ?, ?)", ("Normal-Horde", 13511, ts5, 1.0, 20, 20.0, 1))
                     db.conn.execute("INSERT INTO velocity_obs VALUES (?, ?, ?, ?, ?, ?, ?)", ("Normal-Horde", 274274, ts5, 1.0, 5, 4.2, 1))
-                    # Post-cutover 1-diff brand-new commodity 274299 (first seen at ts4, burst of 19.0 at ts5)
+                    # Post-cutover 1-diff brand-new commodity 274299 (first seen at ts4, 19.0 at ts5)
                     db.conn.execute("INSERT OR REPLACE INTO item_first_seen VALUES ('Normal-Horde', 274299, ?)", (ts4,))
                     db.conn.execute("INSERT INTO velocity_obs VALUES (?, ?, ?, ?, ?, ?, ?)", ("Normal-Horde", 274299, ts5, 1.0, 20, 19.0, 1))
                     db.conn.execute(
@@ -3750,36 +3754,78 @@ class TestSalesPerDayV2(unittest.TestCase):
                 self.assertAlmostEqual(db.get_velocity_total_hours("Normal-Horde", now_ts=ts5), 3.0)
                 v_post = db.get_item_velocity("Normal-Horde", 13511)
                 self.assertEqual(v_post["raw_7d"], 60)
-                self.assertEqual(v_post["est_daily_x1000"], 480000)  # (60 / 3) * 24 * 1000
+                self.assertEqual(v_post["est_daily_x1000"], 60000)  # 60 / max(24, 3) * 24 = 60.0/d
+                self.assertEqual(v_post["denom_hours_x10"], 240)
                 self.assertEqual(v_post["flags"] & 2, 0)  # mature item -> is_new == 0
 
-                # Pre-cutover <7d flask 274274: stays is_new=1, obs_hours=15 (not reset to 3!),
-                # eff_denom_hours = 3.0 * (21.0 / 15.0) = 4.2h -> est = (12.6 / 4.2) * 24 = 72.0/d
+                # Pre-cutover <7d flask 274274: 3h v2 tracked, 12.6 sold -> 12.6/d Day-1 build-up
                 v_flask = db.get_item_velocity("Normal-Horde", 274274)
                 self.assertIsNotNone(v_flask)
                 self.assertEqual(v_flask["flags"] & 3, 3)  # is_comm | is_new
-                self.assertEqual(v_flask["obs_hours"], 15)
+                self.assertEqual(v_flask["obs_hours"], 3)
                 self.assertEqual(v_flask["confidence"], 1)
-                self.assertEqual(v_flask["denom_hours_x10"], 42)
-                self.assertEqual(v_flask["est_daily_x1000"], 72000)
+                self.assertEqual(v_flask["denom_hours_x10"], 240)
+                self.assertEqual(v_flask["est_daily_x1000"], 12600)
 
-                # Post-cutover 1-diff launch burst 274299: MUST stay Collecting (0, conf=0), NOT 152/d!
+                # Post-cutover 1-diff commodity 274299: shows 19.0/d immediately on Day 1!
                 v_burst = db.get_item_velocity("Normal-Horde", 274299)
                 self.assertIsNotNone(v_burst)
                 self.assertEqual(v_burst["flags"] & 3, 3)
                 self.assertEqual(v_burst["flags"] & 4, 0)
-                self.assertEqual(v_burst["est_daily_x1000"], 0)
-                self.assertEqual(v_burst["confidence"], 0)
+                self.assertEqual(v_burst["est_daily_x1000"], 19000)
+                self.assertEqual(v_burst["confidence"], 1)
                 self.assertEqual(v_burst["obs_hours"], 1)
-                self.assertEqual(v_burst["denom_hours_x10"], 120)
+                self.assertEqual(v_burst["denom_hours_x10"], 240)
 
-                # Post-cutover zero-vanish <7d commodity 274298: unioned into item_velocity as Collecting!
+                # Post-cutover zero-vanish <7d commodity 274298: unioned into item_velocity with 0.0/d Day 1
                 v_zv = db.get_item_velocity("Normal-Horde", 274298)
                 self.assertIsNotNone(v_zv)
                 self.assertEqual(v_zv["raw_7d"], 0)
                 self.assertEqual(v_zv["est_daily_x1000"], 0)
-                self.assertEqual(v_zv["confidence"], 0)
+                self.assertEqual(v_zv["confidence"], 1)
+                self.assertEqual(v_zv["denom_hours_x10"], 240)
                 self.assertEqual(v_zv["flags"] & 3, 3)
+
+            # 4) Explicit hourly Day-1 build-up (100 -> 200 -> 300) and multi-day averaging (48h: 600/2 = 300)
+            with SnapshotDB(tmp_path / "day1_buildup.sqlite3") as db:
+                t0 = base_ts
+                with db.conn:
+                    db.conn.execute("INSERT INTO velocity_windows VALUES ('Normal-Horde', ?, 1.0)", (t0,))
+                    db.conn.execute("INSERT INTO velocity_obs VALUES ('Normal-Horde', 274274, ?, 1.0, 100, 100.0, 1)", (t0,))
+                db.rebuild_velocity("Normal-Horde", now_ts=t0)
+                h1 = db.get_item_velocity("Normal-Horde", 274274)
+                self.assertEqual(h1["est_daily_x1000"], 100000)
+                self.assertEqual(h1["denom_hours_x10"], 240)
+                self.assertEqual(h1["confidence"], 1)
+
+                with db.conn:
+                    db.conn.execute("INSERT INTO velocity_windows VALUES ('Normal-Horde', ?, 1.0)", (t0 + 3600,))
+                    db.conn.execute("INSERT INTO velocity_obs VALUES ('Normal-Horde', 274274, ?, 1.0, 100, 100.0, 1)", (t0 + 3600,))
+                db.rebuild_velocity("Normal-Horde", now_ts=t0 + 3600)
+                h2 = db.get_item_velocity("Normal-Horde", 274274)
+                self.assertEqual(h2["est_daily_x1000"], 200000)
+                self.assertEqual(h2["denom_hours_x10"], 240)
+
+                with db.conn:
+                    db.conn.execute("INSERT INTO velocity_windows VALUES ('Normal-Horde', ?, 1.0)", (t0 + 2 * 3600,))
+                    db.conn.execute("INSERT INTO velocity_obs VALUES ('Normal-Horde', 274274, ?, 1.0, 100, 100.0, 1)", (t0 + 2 * 3600,))
+                db.rebuild_velocity("Normal-Horde", now_ts=t0 + 2 * 3600)
+                h3 = db.get_item_velocity("Normal-Horde", 274274)
+                self.assertEqual(h3["est_daily_x1000"], 300000)
+                self.assertEqual(h3["denom_hours_x10"], 240)
+
+                with db.conn:
+                    for h in range(3, 48):
+                        ts_h = t0 + h * 3600
+                        qty_h = 300.0 if h == 47 else 0.0
+                        db.conn.execute("INSERT INTO velocity_windows VALUES ('Normal-Horde', ?, 1.0)", (ts_h,))
+                        if qty_h > 0:
+                            db.conn.execute("INSERT INTO velocity_obs VALUES ('Normal-Horde', 274274, ?, 1.0, 300, 300.0, 1)", (ts_h,))
+                db.rebuild_velocity("Normal-Horde", now_ts=t0 + 47 * 3600)
+                h48 = db.get_item_velocity("Normal-Horde", 274274)
+                self.assertEqual(h48["est_daily_x1000"], 300000)  # 600 / 2 days = 300/day
+                self.assertEqual(h48["denom_hours_x10"], 480)
+                self.assertEqual(h48["confidence"], 2)
 
     def test_meta_velocity_total_hours_x10_and_velocity_truncated_lua51(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

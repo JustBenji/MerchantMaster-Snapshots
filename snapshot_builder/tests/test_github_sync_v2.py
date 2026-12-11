@@ -1557,7 +1557,7 @@ class TestSetupGuiV2(unittest.TestCase):
                 self.assertIsNotNone(pub_v_lotus)
                 self.assertIsNotNone(pub_v_flask)
                 self.assertEqual(pub_v_flask["obs_hours"], 15)
-                self.assertEqual(pub_v_flask["denom_hours_x10"], 210)
+                self.assertEqual(pub_v_flask["denom_hours_x10"], 240)
                 self.assertEqual(pub_v_flask["flags"] & 3, 3)
 
                 build_release_bundle(
@@ -1573,7 +1573,7 @@ class TestSetupGuiV2(unittest.TestCase):
             self.assertIn("item_first_seen", meta_payload)
             vel_by_id = {int(r[1]): r for r in meta_payload["item_velocity"]}
             self.assertEqual(len(vel_by_id[274274]), 10)
-            self.assertEqual(vel_by_id[274274][8], 210)
+            self.assertEqual(vel_by_id[274274][8], 240)
 
             with SnapshotDB(con_db_path) as con_db:
                 res = pull_from_github(
@@ -1585,9 +1585,9 @@ class TestSetupGuiV2(unittest.TestCase):
                 self.assertIsNotNone(con_v_flask)
                 self.assertEqual(con_v_flask["est_daily_x1000"], pub_v_flask["est_daily_x1000"])
                 self.assertEqual(con_v_flask["est_24h_x1000"], pub_v_flask["est_24h_x1000"])
-                self.assertEqual(con_v_flask["denom_hours_x10"], 210)
+                self.assertEqual(con_v_flask["denom_hours_x10"], 240)
                 self.assertEqual(con_v_flask["flags"], pub_v_flask["flags"])
-                self.assertAlmostEqual(con_v_flask["denom_hours"], 21.0)
+                self.assertAlmostEqual(con_v_flask["denom_hours"], 24.0)
 
                 fs_row = con_db.conn.execute(
                     "SELECT first_ts FROM item_first_seen WHERE economy_key = 'Normal-Horde' AND item_id = 274274"
