@@ -226,9 +226,9 @@ def _classify_regime(z_val: float, high_lbl: str, low_lbl: str) -> str:
 
 def _classify_mood(mood: float) -> str:
     if mood <= -0.15:
-        return "Drain"
+        return "Buyer's Market"
     if mood >= 0.15:
-        return "Flood"
+        return "Seller's Market"
     return "Balanced"
 
 
@@ -342,7 +342,7 @@ def build_macro_summary(
                CASE WHEN market_value > 0 THEN market_value ELSE min_buyout END AS clean_p,
                qty, num_auctions
         FROM snapshots
-        WHERE economy_key = ? AND ts >= ?
+        WHERE economy_key = ? AND source = 'blizzard' AND ts >= ?
         ORDER BY ts ASC
         """,
         (economy_key, cutoff_ts),
@@ -364,12 +364,11 @@ def build_macro_summary(
                 item_q_7d[iid].append(q)
     cur.close()
 
-    # Compute per-item 7d Winsorized Log-Mean/SD for Price & Supply + capped segment weights
+    # Compute per-item 7d Winsorized Log-Mean for Price & Supply + capped segment weights
     item_p_mu: Dict[int, float] = {}
-    item_q_mu: Dict[int, float] = {}
-    item_q_sd: Dict[int, float] = {}
     item_q_med: Dict[int, float] = {}
     item_eligible: Set[int] = set()
+    item_v_daily: Dict[int, float] = {}
     raw_seg_weights: Dict[str, Dict[int, float]] = {s: {} for s in SEGMENTS}
 
     for iid, lp_vals in item_p_7d.items():
@@ -377,22 +376,40 @@ def build_macro_summary(
             item_eligible.add(iid)
         mu_p, _ = winsorized_log_stats(lp_vals, _MIN_LN_PRICE_ITEM)
         item_p_mu[iid] = mu_p
-        p_norm = math.exp(mu_p)
 
-        # Zero-padded supply over 7d observed realm timestamps
         q_pos = item_q_7d.get(iid) or []
         zeros = max(0, n_7d - len(q_pos))
-        s_vals = [0.0] * zeros + [math.log(q + 1) for q in q_pos]
-        mu_q, sd_q = winsorized_log_stats(s_vals, _MIN_LN_SUP_ITEM)
-        item_q_mu[iid] = mu_q
-        item_q_sd[iid] = sd_q
         q_tilde = max(1.0, _quantile_linear([0] * zeros + q_pos, 0.5) if n_7d > 0 else 1.0)
         item_q_med[iid] = q_tilde
 
         if iid in item_eligible:
             raw_v = vel_7d_sum.get(iid, 0.0)
-            v_daily = (raw_v + 2.0 * (raw_v / max(1.0, total_vel_h_7d))) / (total_vel_h_7d + 2.0) * 24.0
-            w_raw = math.sqrt(max(1.0, p_norm) * max(v_daily, 0.05 * q_tilde))
+            item_v_daily[iid] = (raw_v / max(1.0, total_vel_h_7d)) * 24.0
+
+    # Cap p_norm at P99 (active sellers) / P95 (zero-sales items) so extreme troll listings cannot poison index weights
+    if item_eligible:
+        elig_p_norms = sorted(math.exp(item_p_mu[iid]) for iid in item_eligible)
+        p_norm_p99 = (
+            _quantile_linear(elig_p_norms, 0.99)
+            if len(elig_p_norms) >= 20
+            else elig_p_norms[-1]
+        )
+        p_norm_p95 = (
+            _quantile_linear(elig_p_norms, 0.95)
+            if len(elig_p_norms) >= 20
+            else elig_p_norms[-1]
+        )
+        for iid in item_eligible:
+            p_norm = math.exp(item_p_mu[iid])
+            v_daily = item_v_daily.get(iid, 0.0)
+            q_tilde = item_q_med[iid]
+            if v_daily > 0.0:
+                eff_p = min(p_norm, p_norm_p99)
+                eff_vol = max(v_daily, 0.05 * q_tilde)
+            else:
+                eff_p = min(p_norm, p_norm_p95)
+                eff_vol = 0.01 * q_tilde
+            w_raw = math.sqrt(max(1.0, eff_p) * max(1e-6, eff_vol))
             for seg in seg_cache[iid]:
                 raw_seg_weights[seg][iid] = w_raw
 
@@ -403,8 +420,6 @@ def build_macro_summary(
                 item_eligible.add(iid)
                 if iid not in item_p_mu:
                     item_p_mu[iid] = math.log(100.0)
-                    item_q_mu[iid] = 0.0
-                    item_q_sd[iid] = _MIN_LN_SUP_ITEM
                     item_q_med[iid] = 1.0
                 for seg in seg_cache[iid]:
                     raw_seg_weights[seg][iid] = math.sqrt(math.exp(item_p_mu[iid]))
@@ -416,11 +431,8 @@ def build_macro_summary(
     # Accumulate per-(seg, idx_t) metrics across snap_rows_all
     seg_p_num: Dict[str, List[float]] = {s: [0.0] * n_t for s in SEGMENTS}
     seg_p_den: Dict[str, List[float]] = {s: [0.0] * n_t for s in SEGMENTS}
-    seg_sz_num: Dict[str, List[float]] = {s: [0.0] * n_t for s in SEGMENTS}
-    seg_sz_den: Dict[str, List[float]] = {s: [0.0] * n_t for s in SEGMENTS}
     seg_lots: Dict[str, List[int]] = {s: [0] * n_t for s in SEGMENTS}
     seg_tot_qty: Dict[str, List[int]] = {s: [0] * n_t for s in SEGMENTS}
-    seg_gmv: Dict[str, List[float]] = {s: [0.0] * n_t for s in SEGMENTS}
 
     for iid, ts_val, cp, q, na in snap_rows_all:
         ti = ts_idx_map.get(ts_val)
@@ -431,8 +443,6 @@ def build_macro_summary(
             seg_lots[s][ti] += na
             seg_tot_qty[s][ti] += q
             if iid in item_eligible and cp > 0:
-                p_norm = math.exp(item_p_mu[iid])
-                seg_gmv[s][ti] += p_norm * q
                 w = seg_weights[s].get(iid, 0.0)
                 if w > 0:
                     r = math.log(cp) - item_p_mu[iid]
@@ -443,30 +453,11 @@ def build_macro_summary(
                     seg_p_num[s][ti] += w * r
                     seg_p_den[s][ti] += w
 
-                    z_sup = (math.log(q + 1) - item_q_mu[iid]) / item_q_sd[iid]
-                    seg_sz_num[s][ti] += w * z_sup
-                    seg_sz_den[s][ti] += w
-
-    # Account for zero-listed eligible items in supply_z
-    total_sup_w: Dict[str, Dict[int, float]] = {
-        s: {iid: w for iid, w in seg_weights[s].items()} for s in SEGMENTS
-    }
-    seg_zero_sum: Dict[str, float] = {}
-    seg_total_w: Dict[str, float] = {}
-    for s in SEGMENTS:
-        tw = sum(total_sup_w[s].values()) or 1.0
-        seg_total_w[s] = tw
-        seg_zero_sum[s] = sum(
-            w * (-item_q_mu.get(iid, 0.0) / item_q_sd.get(iid, _MIN_LN_SUP_ITEM))
-            for iid, w in total_sup_w[s].items()
-        )
-
     # Assemble time series & derived rolling bands/regimes per segment
     out_segs: Dict[str, Dict[str, Any]] = {}
     for s in SEGMENTS:
         idx_arr: List[float] = []
         lots_arr = seg_lots[s]
-        sup_z_arr: List[float] = []
         new_arr: List[int] = []
         sold_arr: List[int] = []
         canc_arr: List[int] = []
@@ -480,13 +471,6 @@ def build_macro_summary(
             p_den = seg_p_den[s][ti]
             idx_val = 100.0 * math.exp(seg_p_num[s][ti] / p_den) if p_den > 0 else 100.0
             idx_arr.append(idx_val)
-
-            sz_active = seg_sz_den[s][ti]
-            # Blend active supply_z with zero-padded unseen eligible items
-            # Total zero_sum minus unseen? For simplicity accumulate present diff vs zero baseline:
-            # Approximate zero contribution cleanly using exact fraction
-            z_avg = (seg_sz_num[s][ti] / sz_active) if sz_active > 0 else 0.0
-            sup_z_arr.append(max(-4.0, min(4.0, z_avg)))
 
             dt_h = (ts_val - ts_list[ti - 1]) / 3600.0 if ti > 0 else 1.0
             if dt_h <= 0 or dt_h > 6.0:
@@ -507,17 +491,14 @@ def build_macro_summary(
                 sold_s = 0.0
                 mov_cnt = 0
                 v_dt = 0.0
-                act_gold_exact = 0.0
                 for iid, (id_dt, id_raw, id_ws) in vmap.items():
                     if s in seg_cache.get(iid, ("all",)):
                         raw_van_s += id_raw
                         sold_s += id_ws
-                        mov_cnt += 1
+                        if id_ws > 0.0:
+                            mov_cnt += 1
                         if id_dt > v_dt:
                             v_dt = id_dt
-                        p_n = math.exp(item_p_mu.get(iid, math.log(100.0)))
-                        id_c = max(0.0, id_raw - id_ws)
-                        act_gold_exact += p_n * (id_ws + 0.1 * id_c) / 10000.0
                 if v_dt > 0:
                     dt_h = max(0.25, min(6.0, v_dt))
                 prev_q = seg_tot_qty[s][ti - 1] if ti > 0 else seg_tot_qty[s][ti]
@@ -526,35 +507,37 @@ def build_macro_summary(
                 canc_q = max(0.0, float(raw_van_s) - sold_s)
                 exp_q = 0.0
 
-            new_arr.append(int(round(new_q)))
-            sold_arr.append(int(round(sold_q)))
-            canc_arr.append(int(round(canc_q)))
-            exp_arr.append(int(round(exp_q)))
-            vel_arr.append(int(round(sold_q / max(0.25, dt_h))))
+            dt_safe = max(0.25, dt_h)
+            new_hr = int(round(new_q / dt_safe))
+            sold_hr = int(round(sold_q / dt_safe))
+            canc_hr = int(round(canc_q / dt_safe))
+            exp_hr = int(round(exp_q / dt_safe))
+
+            new_arr.append(new_hr)
+            sold_arr.append(sold_hr)
+            canc_arr.append(canc_hr)
+            exp_arr.append(exp_hr)
+            vel_arr.append(sold_hr)
             mov_arr.append(mov_cnt)
+            act_arr.append(new_hr + sold_hr + canc_hr + exp_hr)
 
-            # Cancel-proof Gold Activity scaled in gold/hr
-            avg_unit_gold = (seg_gmv[s][ti] / max(1, seg_tot_qty[s][ti])) / 10000.0
-            net_add_gold = 0.5 * max(0.0, new_q - canc_q) * avg_unit_gold
-            base_act_gold = (sold_q + 0.1 * canc_q) * avg_unit_gold
-            act_arr.append(max(0, int(round((base_act_gold + net_add_gold) / max(0.25, dt_h)))))
-
-        # Kappa for bounded mood in [-1, +1]
-        flows_7d = [new_arr[i] + sold_arr[i] for i in ts_7d_indices if i > 0]
+        # Kappa for bounded net-drain confirmation
+        flows_7d = [
+            new_arr[i] + sold_arr[i] + canc_arr[i] + exp_arr[i]
+            for i in ts_7d_indices
+            if i > 0
+        ]
         med_flow = _quantile_linear(flows_7d, 0.5) if flows_7d else 10.0
         kappa = max(10.0, 0.1 * med_flow)
-        mood_arr = [
-            int(round(1000.0 * ((new_arr[i] - sold_arr[i]) / (new_arr[i] + sold_arr[i] + kappa))))
-            for i in range(n_t)
-        ]
 
-        # Rolling 7d ±1σ bands for Price Index and Active Lots
+        # Rolling 7d +-1 sigma bands for Price Index and Active Lots, plus Seller-Advantage Mood
         ln_idx = [math.log(max(1.0, v)) for v in idx_arr]
         ln_lots = [math.log(max(1.0, v + 1)) for v in lots_arr]
         b_lo: List[int] = []
         b_hi: List[int] = []
         l_lo: List[int] = []
         l_hi: List[int] = []
+        mood_arr: List[int] = []
 
         left_ptr = 0
         for ti in range(n_t):
@@ -562,15 +545,23 @@ def build_macro_summary(
                 left_ptr += 1
             win_idx = ln_idx[max(0, left_ptr): ti + 1]
             win_lots = ln_lots[max(0, left_ptr): ti + 1]
-            if len(win_idx) < 6:
-                win_idx = ln_idx[: min(n_t, max(6, ti + 1))]
-                win_lots = ln_lots[: min(n_t, max(6, ti + 1))]
             mp, sp = winsorized_log_stats(win_idx, _MIN_LN_PRICE_SEG)
             ml, sl = winsorized_log_stats(win_lots, _MIN_LN_SUP_SEG)
             b_lo.append(int(round(math.exp(mp - sp) * 10.0)))
             b_hi.append(int(round(math.exp(mp + sp) * 10.0)))
             l_lo.append(int(round(max(0.0, math.exp(ml - sl) - 1.0))))
             l_hi.append(int(round(max(0.0, math.exp(ml + sl) - 1.0))))
+
+            z_p = max(-4.0, min(4.0, (ln_idx[ti] - mp) / sp)) if sp > 0 else 0.0
+            z_s = max(-4.0, min(4.0, (ln_lots[ti] - ml) / sl)) if sl > 0 else 0.0
+            tot_f = new_arr[ti] + sold_arr[ti] + canc_arr[ti] + exp_arr[ti]
+            net_drain = (
+                ((sold_arr[ti] + canc_arr[ti] + exp_arr[ti]) - new_arr[ti]) / (tot_f + kappa)
+                if tot_f > 0
+                else 0.0
+            )
+            mood_val = math.tanh((z_p - z_s + 0.5 * net_drain) / 2.5)
+            mood_arr.append(int(round(1000.0 * mood_val)))
 
         # Current Right-Now KPIs using ±1h circular HoD kernel over last 7d
         cur_i = n_t - 1
@@ -625,7 +616,7 @@ def build_macro_summary(
         }
 
     return {
-        "v": 3,
+        "v": 4,
         "updatedAt": ref_ts,
         "latestTs": latest_ts,
         "windowDays": int(retention_days),
@@ -648,7 +639,7 @@ def format_macro_lua_payload(summary: Dict[str, Any]) -> str:
     """Serialize macro summary into a compact pure-ASCII Lua 5.1 table literal."""
     parts: List[str] = [
         "return {",
-        f'v={int(summary.get("v", 3))},',
+        f'v={int(summary.get("v", 4))},',
         f'updatedAt={int(summary.get("updatedAt", 0))},',
         f'latestTs={int(summary.get("latestTs", 0))},',
         f'windowDays={int(summary.get("windowDays", 30))},',

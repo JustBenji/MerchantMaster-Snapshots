@@ -31,6 +31,8 @@ DEPTH_CHUNK_SIZE = 400
 VELOCITY_CHUNK_SIZE = 400
 HIST24_CHUNK_SIZE = 300
 HIST7D_CHUNK_SIZE = 400
+QTY24_CHUNK_SIZE = 300
+QTY7D_CHUNK_SIZE = 400
 
 COMPANION_TOC_CONTENT = """## Interface: 16001
 ## Title: MerchantMaster Snapshots
@@ -375,14 +377,17 @@ def _format_heat24_entry(summary: Dict[str, Any]) -> str:
     hourly_csv = ",".join(
         [b32(p) if (p is not None and p >= 1) else "" for p in hourly_24[:24]]
     )
+    avg_q = int(summary["avg_qty"])
+    avg_a = int(summary.get("avg_auctions", avg_q) or 0)
+    auc_suffix = f",{b32(avg_a)}" if avg_a != avg_q else ""
     return (
         f"{int(summary['item_id'])}:"
         f"{b32(summary['median_price'])},"
         f"{b32(summary['avg_price'])},"
-        f"{b32(summary['avg_qty'])},"
+        f"{b32(avg_q)},"
         f"{b32(summary['cv_pct'])},"
         f"{b32(summary['total_samples'])},"
-        f"{buy_slot},{buy_p32},{sell_slot},{sell_p32}"
+        f"{buy_slot},{buy_p32},{sell_slot},{sell_p32}{auc_suffix}"
         f"|{hourly_csv}"
     )
 
@@ -391,10 +396,14 @@ def _format_heat7x24_entry(
     item_id: int, cells: List[tuple]
 ) -> str:
     b32 = encode_base32
-    cell_tokens = [
-        f"{slot}={b32(avg_p)},{b32(min_p)},{b32(avg_q)},{b32(n)}"
-        for slot, avg_p, min_p, avg_q, n in cells
-    ]
+    cell_tokens: List[str] = []
+    for cell in cells:
+        slot, avg_p, min_p, avg_q, n = cell[0], cell[1], cell[2], cell[3], cell[4]
+        avg_a = int(cell[5]) if len(cell) >= 6 else int(avg_q)
+        tok = f"{slot}={b32(avg_p)},{b32(min_p)},{b32(avg_q)},{b32(n)}"
+        if avg_a != int(avg_q):
+            tok += f",{b32(avg_a)}"
+        cell_tokens.append(tok)
     return f"{int(item_id)}:" + "|".join(cell_tokens)
 
 
@@ -446,6 +455,30 @@ def _format_hist7d_entry(
 ) -> str:
     b32 = encode_base32
     tokens = [b32(p) if (p is not None and p > 0) else "" for p in prices[:HIST7D_DAYS]]
+    if len(tokens) < HIST7D_DAYS:
+        tokens.extend([""] * (HIST7D_DAYS - len(tokens)))
+    if not any(tokens):
+        return ""
+    return f"{int(item_id)}:{b32(int(start_day))}," + ",".join(tokens)
+
+
+def _format_qty24_entry(
+    item_id: int, start_hour: int, qtys: Sequence[Optional[int]]
+) -> str:
+    b32 = encode_base32
+    tokens = [b32(q) if (q is not None and q >= 0) else "" for q in qtys[:24]]
+    if len(tokens) < 24:
+        tokens.extend([""] * (24 - len(tokens)))
+    if not any(tokens):
+        return ""
+    return f"{int(item_id)}:{b32(int(start_hour))}," + ",".join(tokens)
+
+
+def _format_qty7d_entry(
+    item_id: int, start_day: int, qtys: Sequence[Optional[int]]
+) -> str:
+    b32 = encode_base32
+    tokens = [b32(q) if (q is not None and q >= 0) else "" for q in qtys[:HIST7D_DAYS]]
     if len(tokens) < HIST7D_DAYS:
         tokens.extend([""] * (HIST7D_DAYS - len(tokens)))
     if not any(tokens):
@@ -899,6 +932,7 @@ def export_snapshot_lua(
     )
     econ_plans: List[Dict[str, Any]] = []
     committed_bytes = len(header) + len(max_sys_line)
+    class_map = load_db2_class_map()
 
     for econ in economies:
         latest_items = db.get_latest_items(econ)
@@ -957,6 +991,40 @@ def export_snapshot_lua(
                 if (entry := _format_hist7d_entry(iid, h7d_start, h7d_map[iid]))
             ]
 
+            q24_map = chron.get("qty24") or {}
+            ordered_q24_ids = _prioritize_catalog_first(
+                list(q24_map.keys()),
+                catalog_ids,
+                id_fn=int,
+                non_cat_key=lambda iid: (
+                    -latest_qty_by_id.get(iid, 0),
+                    -sum(1 for q in q24_map[iid] if q is not None),
+                    iid,
+                ),
+            )
+            qty24_entries = [
+                entry
+                for iid in ordered_q24_ids
+                if (entry := _format_qty24_entry(iid, h24_start, q24_map[iid]))
+            ]
+
+            q7d_map = chron.get("qty7d") or {}
+            ordered_q7d_ids = _prioritize_catalog_first(
+                list(q7d_map.keys()),
+                catalog_ids,
+                id_fn=int,
+                non_cat_key=lambda iid: (
+                    -latest_qty_by_id.get(iid, 0),
+                    -sum(1 for q in q7d_map[iid] if q is not None),
+                    iid,
+                ),
+            )
+            qty7d_entries = [
+                entry
+                for iid in ordered_q7d_ids
+                if (entry := _format_qty7d_entry(iid, h7d_start, q7d_map[iid]))
+            ]
+
             summaries, heat_cells = db.get_heatmap_summaries_and_cells(econ)
             avail_ids = sorted(set(summaries.keys()) & set(heat_cells.keys()))
             ordered_heat_ids = _prioritize_catalog_first(
@@ -1008,6 +1076,8 @@ def export_snapshot_lua(
         else:
             hist24_entries = []
             hist7d_entries = []
+            qty24_entries = []
+            qty7d_entries = []
             ordered_heat_ids = []
             heat_cells = {}
             heat24_entries = []
@@ -1023,7 +1093,7 @@ def export_snapshot_lua(
                 economy_key=econ,
                 now_ts=ref_ts,
                 retention_days=retention_days,
-                class_map=load_db2_class_map(),
+                class_map=class_map,
             )
             if macro_sum is not None:
                 macro_line = _wrap_call("MACRO", econ, format_macro_lua_payload(macro_sum))
@@ -1038,6 +1108,8 @@ def export_snapshot_lua(
                 f"heatmapCount={len(ordered_heat_ids)},"
                 f"hist24Count={len(hist24_entries)},"
                 f"hist7dCount={len(hist7d_entries)},"
+                f"qty24Count={len(qty24_entries)},"
+                f"qty7dCount={len(qty7d_entries)},"
                 f"depthCount={len(depth_entries)},"
                 f"velocityCount={len(velocity_entries)},"
                 f"velocityObsHours={velocity_obs_hours},"
@@ -1065,6 +1137,12 @@ def export_snapshot_lua(
                 "hist7d_entries": hist7d_entries,
                 "hist7d_lines": [],
                 "hist7d_count": 0,
+                "qty24_entries": qty24_entries,
+                "qty24_lines": [],
+                "qty24_count": 0,
+                "qty7d_entries": qty7d_entries,
+                "qty7d_lines": [],
+                "qty7d_count": 0,
                 "heat24_entries": heat24_entries,
                 "heat24_lines": [],
                 "heat24_count": 0,
@@ -1101,6 +1179,8 @@ def export_snapshot_lua(
         (full_plans, "HEAT24", "heat24_entries", "heat24_lines", "heat24_count", HEAT24_CHUNK_SIZE, False),
         (full_plans, "DEPTH", "depth_entries", "depth_lines", "depth_count", DEPTH_CHUNK_SIZE, False),
         (full_plans, "VELOCITY", "velocity_entries", "velocity_lines", "velocity_count", VELOCITY_CHUNK_SIZE, False),
+        (full_plans, "QTY24", "qty24_entries", "qty24_lines", "qty24_count", QTY24_CHUNK_SIZE, False),
+        (full_plans, "QTY7D", "qty7d_entries", "qty7d_lines", "qty7d_count", QTY7D_CHUNK_SIZE, False),
         (compare_plans, "LATEST", "latest_entries", "latest_lines", "item_count", LATEST_CHUNK_SIZE, True),
     )
     for tier_plans, tag, e_key, l_key, c_key, chunk_sz, res_meta in tier_specs:
@@ -1109,12 +1189,15 @@ def export_snapshot_lua(
         )
         if tier_trunc:
             truncated = True
-        if res_meta and tag == "LATEST":
+        if res_meta and tag == "LATEST" and tier_plans is full_plans:
             for plan in full_plans:
                 m_line = plan.get("macro_line") or ""
-                if plan["emit_economy"] and m_line and len(m_line) <= remaining_bytes:
-                    plan["macro_emitted"] = True
-                    remaining_bytes -= len(m_line)
+                if plan["emit_economy"] and m_line and not plan["macro_emitted"]:
+                    if len(m_line) <= remaining_bytes:
+                        plan["macro_emitted"] = True
+                        remaining_bytes -= len(m_line)
+                    else:
+                        truncated = True
 
     if remaining_bytes > 0:
         for plan in full_plans:
@@ -1162,6 +1245,8 @@ def export_snapshot_lua(
                 f'heatmapCount={plan["heatmap_count"]},'
                 f'hist24Count={plan["hist24_count"]},'
                 f'hist7dCount={plan["hist7d_count"]},'
+                f'qty24Count={plan["qty24_count"]},'
+                f'qty7dCount={plan["qty7d_count"]},'
                 f'depthCount={plan["depth_count"]},'
                 f'velocityCount={plan["velocity_count"]},'
                 f'velocityObsHours={plan["velocity_obs_hours"]},'
@@ -1176,6 +1261,8 @@ def export_snapshot_lua(
             body_parts.extend(plan["hist7d_lines"])
             body_parts.extend(plan["depth_lines"])
             body_parts.extend(plan["velocity_lines"])
+            body_parts.extend(plan["qty24_lines"])
+            body_parts.extend(plan["qty7d_lines"])
             body_parts.extend(plan["heat24_lines"])
             body_parts.extend(plan["heat7x24_lines"])
         econ_stats[econ] = {
@@ -1184,6 +1271,8 @@ def export_snapshot_lua(
             "item_count": plan["item_count"],
             "hist24_count": plan["hist24_count"],
             "hist7d_count": plan["hist7d_count"],
+            "qty24_count": plan["qty24_count"],
+            "qty7d_count": plan["qty7d_count"],
             "depth_count": plan["depth_count"],
             "velocity_count": plan["velocity_count"],
             "velocity_obs_hours": plan["velocity_obs_hours"],

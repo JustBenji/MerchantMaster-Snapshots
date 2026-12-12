@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS heatmap_cells (
     avg_price     INTEGER NOT NULL,
     min_price     INTEGER NOT NULL,
     avg_qty       INTEGER NOT NULL,
+    avg_auctions  INTEGER NOT NULL DEFAULT 0,
     sample_count  INTEGER NOT NULL,
     PRIMARY KEY (economy_key, item_id, dow, hour)
 );
@@ -354,6 +355,16 @@ class SnapshotDB:
                 self._set_meta_locked(
                     "velocity_v2_min_ts", str(int(max_v1_row[0]) + 1)
                 )
+
+        hm_cols = {
+            str(r[1])
+            for r in self.conn.execute('PRAGMA table_info("heatmap_cells")').fetchall()
+        }
+        if "avg_auctions" not in hm_cols:
+            self.conn.execute(
+                "ALTER TABLE heatmap_cells ADD COLUMN avg_auctions INTEGER NOT NULL DEFAULT 0;"
+            )
+            self._delete_meta_prefix_locked("heatmap_mode:")
 
         if self.get_meta("item_first_seen_backfilled") != "1":
             has_snaps = (
@@ -1546,6 +1557,14 @@ class SnapshotDB:
                                         """,
                                         (next_delta, economy_key, next_ts),
                                     )
+                                    self.conn.execute(
+                                        """
+                                        UPDATE segment_flow_obs
+                                        SET dt_hours = ?
+                                        WHERE economy_key = ? AND ts = ?
+                                        """,
+                                        (next_delta, economy_key, next_ts),
+                                    )
 
                         tuple_cur = self.conn.cursor()
                         tuple_cur.row_factory = None
@@ -1923,10 +1942,11 @@ class SnapshotDB:
                         for iid, exp_q in short_expired_by_item.items():
                             for s in classify_item_segments(iid, cmap):
                                 seg_acc[s][5] += float(exp_q)
+                        flow_ts = snap_ts if half_filter is not None else eff_ts
                         flow_tuples = [
                             (
                                 economy_key,
-                                eff_ts,
+                                flow_ts,
                                 s,
                                 win_dt_hours,
                                 int(seg_acc[s][0]),
@@ -1958,6 +1978,7 @@ class SnapshotDB:
                                     est_cancelled, short_expired
                                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 ON CONFLICT(economy_key, ts, segment_key) DO UPDATE SET
+                                    dt_hours = MAX(segment_flow_obs.dt_hours, excluded.dt_hours),
                                     active_lots = segment_flow_obs.active_lots + excluded.active_lots,
                                     moving_items = segment_flow_obs.moving_items + excluded.moving_items,
                                     new_qty = segment_flow_obs.new_qty + excluded.new_qty,
@@ -2275,6 +2296,7 @@ class SnapshotDB:
                             NULLIF(recent_value, 0)
                         ) AS price,
                         qty,
+                        num_auctions,
                         CAST(ts / 3600 AS INTEGER) AS hour_bucket
                     FROM snapshots
                     WHERE economy_key = ? AND source = 'blizzard' AND ts >= ?
@@ -2286,6 +2308,7 @@ class SnapshotDB:
                         hour,
                         price,
                         qty,
+                        num_auctions,
                         ROW_NUMBER() OVER (
                             PARTITION BY item_id, hour_bucket
                             ORDER BY ts DESC
@@ -2295,7 +2318,7 @@ class SnapshotDB:
                 )
                 INSERT INTO heatmap_cells (
                     economy_key, item_id, dow, hour,
-                    avg_price, min_price, avg_qty, sample_count
+                    avg_price, min_price, avg_qty, avg_auctions, sample_count
                 )
                 SELECT
                     ?,
@@ -2305,6 +2328,7 @@ class SnapshotDB:
                     CAST(ROUND(AVG(price)) AS INTEGER) AS avg_price,
                     MIN(price) AS min_price,
                     CAST(ROUND(AVG(qty)) AS INTEGER) AS avg_qty,
+                    CAST(ROUND(AVG(num_auctions)) AS INTEGER) AS avg_auctions,
                     COUNT(*) AS sample_count
                 FROM dedup
                 WHERE rn = 1
@@ -2517,14 +2541,14 @@ class SnapshotDB:
         self, economy_key: str, *, include_cells: bool
     ) -> Tuple[
         Dict[int, Dict[str, Any]],
-        Dict[int, List[Tuple[int, int, int, int, int]]],
+        Dict[int, List[Tuple[int, int, int, int, int, int]]],
     ]:
         """Single-pass PK-ordered read of heatmap_cells using a tuple cursor."""
         cur = self.conn.cursor()
         cur.row_factory = None
         cur.execute(
             """
-            SELECT item_id, dow, hour, avg_price, min_price, avg_qty, sample_count
+            SELECT item_id, dow, hour, avg_price, min_price, avg_qty, avg_auctions, sample_count
             FROM heatmap_cells
             WHERE economy_key = ?
             ORDER BY item_id ASC, dow ASC, hour ASC
@@ -2533,13 +2557,14 @@ class SnapshotDB:
         )
 
         summaries: Dict[int, Dict[str, Any]] = {}
-        cells_map: Dict[int, List[Tuple[int, int, int, int, int]]] = {}
+        cells_map: Dict[int, List[Tuple[int, int, int, int, int, int]]] = {}
 
         cur_item: Optional[int] = None
-        cur_cells: List[Tuple[int, int, int, int, int]] = []
+        cur_cells: List[Tuple[int, int, int, int, int, int]] = []
         total_samples = 0
         weighted_price_sum = 0
         weighted_qty_sum = 0
+        weighted_auctions_sum = 0
         weighted_pairs: List[Tuple[int, int]] = []
         hourly_sum = [0] * 24
         hourly_cnt = [0] * 24
@@ -2567,6 +2592,7 @@ class SnapshotDB:
             avg_price_f = weighted_price_sum / total_samples
             avg_price = int(round(avg_price_f))
             avg_qty = int(round(weighted_qty_sum / total_samples))
+            avg_auctions = int(round(weighted_auctions_sum / total_samples))
 
             n_pairs = len(weighted_pairs)
             if n_pairs == 1:
@@ -2635,6 +2661,7 @@ class SnapshotDB:
                 "avg_price": avg_price,
                 "median_price": median_price,
                 "avg_qty": avg_qty,
+                "avg_auctions": avg_auctions,
                 "cv_pct": cv_pct,
                 "total_samples": total_samples,
                 "best_buy": best_buy,
@@ -2642,7 +2669,7 @@ class SnapshotDB:
                 "hourly_24": hourly_24,
             }
 
-        for item_id, dow, hour, avg_p, min_p, avg_q, n in cur:
+        for item_id, dow, hour, avg_p, min_p, avg_q, avg_a, n in cur:
             if item_id != cur_item:
                 _flush_item()
                 cur_item = item_id
@@ -2650,6 +2677,7 @@ class SnapshotDB:
                 total_samples = 0
                 weighted_price_sum = 0
                 weighted_qty_sum = 0
+                weighted_auctions_sum = 0
                 weighted_pairs = []
                 hourly_sum = [0] * 24
                 hourly_cnt = [0] * 24
@@ -2658,7 +2686,7 @@ class SnapshotDB:
 
             slot = dow * 24 + hour
             if include_cells:
-                cur_cells.append((slot, avg_p, min_p, avg_q, n))
+                cur_cells.append((slot, avg_p, min_p, avg_q, n, avg_a))
 
             if avg_p <= 0 or n <= 0:
                 continue
@@ -2667,6 +2695,7 @@ class SnapshotDB:
             total_samples += n
             weighted_price_sum += pn
             weighted_qty_sum += avg_q * n
+            weighted_auctions_sum += avg_a * n
             weighted_pairs.append((avg_p, n))
             hourly_sum[hour] += pn
             hourly_cnt[hour] += n
@@ -2727,7 +2756,7 @@ class SnapshotDB:
         self, economy_key: str
     ) -> Tuple[
         Dict[int, Dict[str, Any]],
-        Dict[int, List[Tuple[int, int, int, int, int]]],
+        Dict[int, List[Tuple[int, int, int, int, int, int]]],
     ]:
         """Compute HEAT24 summaries and collect sparse 7x24 cells in a single pass."""
         return self._read_heatmap_data(economy_key, include_cells=True)
@@ -2739,23 +2768,23 @@ class SnapshotDB:
 
     def get_heatmap_cells(
         self, economy_key: str
-    ) -> Dict[int, List[Tuple[int, int, int, int, int]]]:
-        """Return sparse cells per item: {item_id: [(slot, avg_p, min_p, avg_q, n), ...]}."""
+    ) -> Dict[int, List[Tuple[int, int, int, int, int, int]]]:
+        """Return sparse cells per item: {item_id: [(slot, avg_p, min_p, avg_q, n, avg_a), ...]}."""
         cur = self.conn.cursor()
         cur.row_factory = None
         cur.execute(
             """
-            SELECT item_id, dow, hour, avg_price, min_price, avg_qty, sample_count
+            SELECT item_id, dow, hour, avg_price, min_price, avg_qty, avg_auctions, sample_count
             FROM heatmap_cells
             WHERE economy_key = ?
             ORDER BY item_id ASC, dow ASC, hour ASC
             """,
             (economy_key,),
         )
-        out: Dict[int, List[Tuple[int, int, int, int, int]]] = {}
-        for item_id, dow, hour, avg_p, min_p, avg_q, n in cur:
+        out: Dict[int, List[Tuple[int, int, int, int, int, int]]] = {}
+        for item_id, dow, hour, avg_p, min_p, avg_q, avg_a, n in cur:
             bucket = out.get(item_id)
-            cell = (dow * 24 + hour, avg_p, min_p, avg_q, n)
+            cell = (dow * 24 + hour, avg_p, min_p, avg_q, n, avg_a)
             if bucket is None:
                 out[item_id] = [cell]
             else:
@@ -2851,6 +2880,7 @@ class SnapshotDB:
         cur.row_factory = None
 
         hist24: Dict[int, List[Optional[int]]] = {}
+        qty24: Dict[int, List[Optional[int]]] = {}
         cur.execute(
             """
             SELECT
@@ -2858,7 +2888,8 @@ class SnapshotDB:
                 CAST(ts / 3600 AS INTEGER) AS epoch_hour,
                 MAX(ts) AS max_ts,
                 min_buyout,
-                market_value
+                market_value,
+                qty
             FROM snapshots
             WHERE economy_key = ?
               AND source = 'blizzard'
@@ -2870,7 +2901,7 @@ class SnapshotDB:
             """,
             (economy_key, cutoff_24h, ref_ts),
         )
-        for item_id, epoch_hour, _max_ts, min_b, mkt_v in cur:
+        for item_id, epoch_hour, _max_ts, min_b, mkt_v, qty_v in cur:
             idx = int(epoch_hour) - start_hour
             if 0 <= idx < 24:
                 price = int(min_b) if int(min_b) > 0 else int(mkt_v)
@@ -2881,8 +2912,14 @@ class SnapshotDB:
                         slots = [None] * 24
                         hist24[iid] = slots
                     slots[idx] = price
+                    q_slots = qty24.get(iid)
+                    if q_slots is None:
+                        q_slots = [None] * 24
+                        qty24[iid] = q_slots
+                    q_slots[idx] = max(0, int(qty_v))
 
         hist7d: Dict[int, List[Optional[int]]] = {}
+        qty7d: Dict[int, List[Optional[int]]] = {}
         cur.execute(
             """
             SELECT
@@ -2890,7 +2927,8 @@ class SnapshotDB:
                 CAST(ts / 86400 AS INTEGER) AS epoch_day,
                 MAX(ts) AS max_ts,
                 min_buyout,
-                market_value
+                market_value,
+                qty
             FROM snapshots
             WHERE economy_key = ?
               AND source = 'blizzard'
@@ -2902,7 +2940,7 @@ class SnapshotDB:
             """,
             (economy_key, cutoff_7d, ref_ts),
         )
-        for item_id, epoch_day, _max_ts, min_b, mkt_v in cur:
+        for item_id, epoch_day, _max_ts, min_b, mkt_v, qty_v in cur:
             idx = int(epoch_day) - start_day
             if 0 <= idx < hist7d_days:
                 price = int(min_b) if int(min_b) > 0 else int(mkt_v)
@@ -2913,6 +2951,11 @@ class SnapshotDB:
                         slots = [None] * hist7d_days
                         hist7d[iid] = slots
                     slots[idx] = price
+                    q_slots = qty7d.get(iid)
+                    if q_slots is None:
+                        q_slots = [None] * hist7d_days
+                        qty7d[iid] = q_slots
+                    q_slots[idx] = max(0, int(qty_v))
 
         cur.close()
         return {
@@ -2922,6 +2965,8 @@ class SnapshotDB:
             "cur_day": cur_day,
             "hist24": hist24,
             "hist7d": hist7d,
+            "qty24": qty24,
+            "qty7d": qty7d,
         }
 
     def get_economy_source_label(self, economy_key: str) -> str:
@@ -3273,6 +3318,39 @@ class SnapshotDB:
             for econ, ts, dt_hours in cur.fetchall()
         ]
 
+        max_flow_row = cur.execute("SELECT MAX(ts) FROM segment_flow_obs").fetchone()
+        flow_cutoff = (
+            int(max_flow_row[0]) - RETENTION_DAYS * 86400
+            if (max_flow_row is not None and max_flow_row[0] is not None)
+            else 0
+        )
+        cur.execute(
+            """
+            SELECT economy_key, ts, segment_key, dt_hours,
+                   active_lots, moving_items, new_qty,
+                   est_sold, est_cancelled, short_expired
+            FROM segment_flow_obs
+            WHERE ts >= ?
+            ORDER BY economy_key ASC, ts ASC, segment_key ASC
+            """,
+            (flow_cutoff,),
+        )
+        flow_rows = [
+            [
+                str(econ),
+                int(ts),
+                str(seg),
+                round(float(dt_h), 4),
+                int(lots),
+                int(mov),
+                int(new_q),
+                round(float(sold), 3),
+                round(float(canc), 3),
+                int(exp),
+            ]
+            for econ, ts, seg, dt_h, lots, mov, new_q, sold, canc, exp in cur.fetchall()
+        ]
+
         cur.execute(
             """
             SELECT economy_key, item_id, ts, source,
@@ -3303,6 +3381,7 @@ class SnapshotDB:
             {r[0] for r in depth_rows}
             | {r[0] for r in vel_rows}
             | {r[0] for r in win_rows}
+            | {r[0] for r in flow_rows}
         )
         latest_only_econs = sorted({r[0] for r in latest_only_rows})
         return {
@@ -3311,6 +3390,7 @@ class SnapshotDB:
             "item_depth": depth_rows,
             "item_velocity": vel_rows,
             "velocity_windows": win_rows,
+            "segment_flow": flow_rows,
             "item_first_seen": first_seen_rows,
             "latest_only_economies": latest_only_econs,
             "latest_only": latest_only_rows,
@@ -3417,6 +3497,39 @@ class SnapshotDB:
             win_econs.add(econ)
             win_tuples.append((econ, ts, dt_h))
 
+        has_segment_flow = "segment_flow" in payload
+        flow_tuples: List[Tuple[str, int, str, float, int, int, int, float, float, int]] = []
+        flow_econs: Set[str] = set(declared_econs) if has_segment_flow else set()
+        for entry in payload.get("segment_flow") or []:
+            if isinstance(entry, dict):
+                econ = str(entry.get("economy_key", "")).strip()
+                ts = int(entry.get("ts", 0) or 0)
+                seg = str(entry.get("segment_key", "")).strip()
+                dt_h = float(entry.get("dt_hours", 1.0) or 1.0)
+                lots = int(entry.get("active_lots", 0) or 0)
+                mov = int(entry.get("moving_items", 0) or 0)
+                new_q = int(entry.get("new_qty", 0) or 0)
+                sold = float(entry.get("est_sold", 0.0) or 0.0)
+                canc = float(entry.get("est_cancelled", 0.0) or 0.0)
+                exp = int(entry.get("short_expired", 0) or 0)
+            elif isinstance(entry, (list, tuple)) and len(entry) >= 10:
+                econ = str(entry[0]).strip()
+                ts = int(entry[1])
+                seg = str(entry[2]).strip()
+                dt_h = float(entry[3])
+                lots = int(entry[4])
+                mov = int(entry[5])
+                new_q = int(entry[6])
+                sold = float(entry[7])
+                canc = float(entry[8])
+                exp = int(entry[9])
+            else:
+                continue
+            if not econ or ts <= 0 or not seg:
+                continue
+            flow_econs.add(econ)
+            flow_tuples.append((econ, ts, seg, dt_h, lots, mov, new_q, sold, canc, exp))
+
         latest_only_econs: Set[str] = {
             str(e).strip()
             for e in (payload.get("latest_only_economies") or [])
@@ -3502,6 +3615,23 @@ class SnapshotDB:
                     """,
                     win_tuples,
                 )
+
+            if has_segment_flow:
+                for econ in sorted(flow_econs):
+                    self.conn.execute(
+                        "DELETE FROM segment_flow_obs WHERE economy_key = ?", (econ,)
+                    )
+                if flow_tuples:
+                    self.conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO segment_flow_obs (
+                            economy_key, ts, segment_key, dt_hours,
+                            active_lots, moving_items, new_qty, est_sold,
+                            est_cancelled, short_expired
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        flow_tuples,
+                    )
 
             if latest_only_econs or latest_only_tuples:
                 snap_econs = {

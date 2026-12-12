@@ -710,8 +710,8 @@ class TestDBAndHeatmap(unittest.TestCase):
                 self.assertEqual(
                     cells,
                     [
-                        (12, 60000, 60000, 25, 1),
-                        (44, 100000, 100000, 8, 1),
+                        (12, 60000, 60000, 25, 1, 12),
+                        (44, 100000, 100000, 8, 1, 8),
                     ],
                 )
 
@@ -1304,7 +1304,7 @@ f1("MerchantMaster_Snapshots", ns)
 local f2 = assert(loadfile(arg[2]))
 f2("MerchantMaster_Snapshots", ns)
 
-assert(#calls == 8, "expected 8 LoadSnapshots calls, got " .. tostring(#calls))
+assert(#calls == 10, "expected 10 LoadSnapshots calls, got " .. tostring(#calls))
 assert(calls[1].tag == "SYSTEM" and calls[1].econ == "_global")
 assert(calls[2].tag == "META" and calls[2].econ == "Normal-Horde")
 local metaFn = assert(loadstring(calls[2].data))
@@ -1330,13 +1330,20 @@ assert(latest[13468].minB == 90000 and latest[13468].dt == 0)
 assert(latest[55555].minB == 1073741824 + 77777)
 assert(latest[55555].dt > 0)
 
-assert(calls[4].tag == "MACRO")
-assert(calls[5].tag == "HIST24")
-assert(calls[6].tag == "HIST7D")
+local by_tag = {}
+for _, c in ipairs(calls) do
+    by_tag[c.tag] = c
+end
+assert(by_tag.MACRO ~= nil)
+assert(by_tag.HIST24 ~= nil)
+assert(by_tag.HIST7D ~= nil)
+assert(by_tag.QTY24 ~= nil)
+assert(by_tag.QTY7D ~= nil)
+assert(by_tag.HEAT24 ~= nil)
+assert(by_tag.HEAT7X24 ~= nil)
 
-assert(calls[7].tag == "HEAT24")
 local h24 = {}
-for rec in string.gmatch(calls[7].data, "[^;]+") do
+for rec in string.gmatch(by_tag.HEAT24.data, "[^;]+") do
     local id, head, tail = string.match(rec, "^(%d+):([^|]+)|(.*)$")
     assert(id and head and tail, "bad HEAT24 rec: " .. rec)
     local commas = 0
@@ -1346,14 +1353,13 @@ for rec in string.gmatch(calls[7].data, "[^;]+") do
 end
 assert(h24[13468] ~= nil and h24[55555] ~= nil)
 
-assert(calls[8].tag == "HEAT7X24")
 local h7 = {}
-for rec in string.gmatch(calls[8].data, "[^;]+") do
+for rec in string.gmatch(by_tag.HEAT7X24.data, "[^;]+") do
     local id, body = string.match(rec, "^(%d+):(.*)$")
     assert(id and body, "bad HEAT7X24 rec: " .. rec)
     local cells = {}
     for cell in string.gmatch(body, "[^|]+") do
-        local slot, a, m, q, n = string.match(cell, "^(%d+)=([^,]+),([^,]+),([^,]+),([^,]+)$")
+        local slot, a, m, q, n = string.match(cell, "^(%d+)=([^,]+),([^,]+),([^,]+),([^,]+)")
         assert(slot, "bad cell: " .. cell)
         cells[tonumber(slot)] = { decodeB32(a), decodeB32(m), decodeB32(q), decodeB32(n) }
     end
@@ -1502,7 +1508,7 @@ local ns = {}
 assert(loadfile(arg[1]))("MerchantMaster_Snapshots", ns)
 assert(loadfile(arg[2]))("MerchantMaster_Snapshots", ns)
 
-assert(#calls == 10, "expected 10 LoadSnapshots calls, got " .. tostring(#calls))
+assert(#calls == 12, "expected 12 LoadSnapshots calls, got " .. tostring(#calls))
 local metaFn = assert(loadstring(byTag["META"]))
 setfenv(metaFn, {})
 local meta = metaFn()
@@ -1577,7 +1583,11 @@ print("LUA51_DEPTH_VELOCITY_OK")
                 base_without_var = sum(
                     len((ln + "\n").encode("ascii"))
                     for ln in full_text.splitlines()
-                    if '"DEPTH"' not in ln and '"VELOCITY"' not in ln and '"HEAT7X24"' not in ln
+                    if '"DEPTH"' not in ln
+                    and '"VELOCITY"' not in ln
+                    and '"QTY24"' not in ln
+                    and '"QTY7D"' not in ln
+                    and '"HEAT7X24"' not in ln
                 )
                 depth_line = [ln for ln in full_text.splitlines() if '"DEPTH"' in ln][0]
                 # Allow META + LATEST + HEAT24 + 1st DEPTH entry (13468) only
@@ -3876,7 +3886,10 @@ class TestSalesPerDayV2(unittest.TestCase):
                 base_no_vel_h7 = sum(
                     len((ln + "\n").encode("ascii"))
                     for ln in full_txt.splitlines()
-                    if '"VELOCITY"' not in ln and '"HEAT7X24"' not in ln
+                    if '"VELOCITY"' not in ln
+                    and '"QTY24"' not in ln
+                    and '"QTY7D"' not in ln
+                    and '"HEAT7X24"' not in ln
                 )
                 vel_line = [ln for ln in full_txt.splitlines() if '"VELOCITY"' in ln][0]
                 first_vel_only = vel_line.split(";")[0] + "]])\n"

@@ -1086,7 +1086,8 @@ def run_inspect(args: argparse.Namespace) -> int:
     cells = cells_map.get(item_id, [])
     if cells:
         grid = [[None for _ in range(24)] for _ in range(7)]
-        for slot, avg_p, min_p, avg_q, n in cells:
+        for cell in cells:
+            slot, avg_p, min_p, avg_q, n = cell[0], cell[1], cell[2], cell[3], cell[4]
             grid[slot // 24][slot % 24] = (avg_p, min_p, avg_q, n)
         print("  7x24 Populated Cells (avg_c / n):")
         for dow in range(7):
