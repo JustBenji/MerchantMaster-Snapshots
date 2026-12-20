@@ -23,7 +23,7 @@ from .config import (
     load_catalog_ids,
     load_runner_config,
 )
-from .db import SnapshotDB
+from .db import MAX_DEPTH_TIERS, SnapshotDB
 from .macro_aggregator import build_macro_summary, format_macro_lua_payload, load_db2_class_map
 from .scheduler import DEFAULT_INTERVAL_MINUTES, task_status
 
@@ -413,7 +413,7 @@ def _format_depth_entry(
     b32 = encode_base32
     tier_tokens = [
         f"{b32(int(p))},{b32(int(q))}"
-        for p, q in tiers[:6]
+        for p, q in tiers[:MAX_DEPTH_TIERS]
         if int(p) > 0 and int(q) > 0
     ]
     if not tier_tokens:

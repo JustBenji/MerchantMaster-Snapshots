@@ -21,13 +21,12 @@ from .config import (
     HouseKey,
     get_blizzard_credentials,
 )
-from .db import SnapshotDB
+from .db import MAX_DEPTH_TIERS, SnapshotDB
 from .raw_archive import write_raw_snapshot_archive
 
 HttpResponse = Tuple[int, Dict[str, str], bytes]
 HttpTransport = Callable[[str, str, Dict[str, str], Optional[bytes], float], HttpResponse]
 
-MAX_DEPTH_TIERS = 6
 RawLot = Tuple[int, int, int, int, str, int]  # (auction_id, item_id, unit_price, qty, time_left, is_commodity)
 
 
@@ -193,20 +192,49 @@ def _parse_blizzard_auctions(
         lots.sort(key=lambda pair: pair[0])
         min_buyout = lots[0][0]
         total_qty = sum(q for _, q in lots)
-        # Micro-front outlier trim: ignore <=2 tiny low-ball stacks (<=2% of qty) >=15% below next lot
-        clean_lots = lots
-        if len(lots) >= 2 and total_qty >= 20:
-            q_front = lots[0][1]
-            p_front = lots[0][0]
-            p_next = lots[1][0]
-            if q_front <= min(2, total_qty // 50) and p_next >= int(math.ceil(p_front * 1.15)):
-                clean_lots = lots[1:]
-        clean_qty = sum(q for _, q in clean_lots) or total_qty
+
+        # Collapse identical unit prices into exact ascending rungs first so a real
+        # supply level split across many small auctions is never misclassified as dust.
+        exact_rungs: List[Tuple[int, int]] = []
+        for unit_p, q in lots:
+            if exact_rungs and exact_rungs[-1][0] == unit_p:
+                exact_rungs[-1] = (unit_p, exact_rungs[-1][1] + q)
+            else:
+                exact_rungs.append((unit_p, q))
+
+        # Cumulative micro-front outlier trim: skip consecutive thin front rungs while
+        # cumulative qty <= max(2, min(10, total_qty // 50)) (never trimming the whole
+        # book when total_qty <= 2 or >20% of tiny books, or when a single price level
+        # holds real supply) whenever the non-dust anchor rung sits >= 15% higher.
+        clean_rungs = exact_rungs
+        if len(exact_rungs) >= 2 and total_qty > 2:
+            max_trim_qty = min(max(2, min(10, total_qty // 50)), (total_qty - 1) // 5)
+            if max_trim_qty >= 1:
+                cum_qty = 0
+                anchor_idx = 0
+                for idx, (_, rq) in enumerate(exact_rungs):
+                    if cum_qty + rq <= max_trim_qty and idx + 1 < len(exact_rungs):
+                        cum_qty += rq
+                        anchor_idx = idx + 1
+                    else:
+                        break
+                if anchor_idx > 0:
+                    anchor_price = exact_rungs[anchor_idx][0]
+                    trim_idx = 0
+                    while (
+                        trim_idx < anchor_idx
+                        and anchor_price >= int(math.ceil(exact_rungs[trim_idx][0] * 1.15))
+                    ):
+                        trim_idx += 1
+                    if trim_idx > 0:
+                        clean_rungs = exact_rungs[trim_idx:]
+
+        clean_qty = sum(q for _, q in clean_rungs) or total_qty
         target_qty = max(1, int(math.ceil(clean_qty * 0.30)))
 
         remaining = target_qty
         weighted_sum = 0
-        for unit_p, q in clean_lots:
+        for unit_p, q in clean_rungs:
             take = q if q <= remaining else remaining
             weighted_sum += unit_p * take
             remaining -= take
@@ -214,14 +242,36 @@ def _parse_blizzard_auctions(
                 break
         market_value = max(1, int(round(weighted_sum / target_qty)))
 
+        # Bucketed depth tiers: keep rungs 1-3 exact for front-of-book bait detection,
+        # then merge rungs > 3 into 1% relative price buckets up to MAX_DEPTH_TIERS
+        # so 6x 1c layering collapses into one rung instead of blinding real supply.
         depth_tiers: List[Tuple[int, int]] = []
-        for unit_p, q in lots:
-            if depth_tiers and depth_tiers[-1][0] == unit_p:
-                depth_tiers[-1] = (unit_p, depth_tiers[-1][1] + q)
-            else:
+        bucket_limit = 0
+        bucket_qty = 0
+        bucket_cost = 0
+        for unit_p, q in exact_rungs:
+            if len(depth_tiers) < 3:
+                depth_tiers.append((unit_p, q))
+                continue
+            if bucket_qty == 0:
                 if len(depth_tiers) >= MAX_DEPTH_TIERS:
                     break
-                depth_tiers.append((unit_p, q))
+                bucket_limit = unit_p + max(1, unit_p // 100)
+                bucket_qty = q
+                bucket_cost = unit_p * q
+            elif unit_p <= bucket_limit:
+                bucket_qty += q
+                bucket_cost += unit_p * q
+            else:
+                depth_tiers.append((max(1, int(round(bucket_cost / bucket_qty))), bucket_qty))
+                if len(depth_tiers) >= MAX_DEPTH_TIERS:
+                    bucket_qty = 0
+                    break
+                bucket_limit = unit_p + max(1, unit_p // 100)
+                bucket_qty = q
+                bucket_cost = unit_p * q
+        if bucket_qty > 0 and len(depth_tiers) < MAX_DEPTH_TIERS:
+            depth_tiers.append((max(1, int(round(bucket_cost / bucket_qty))), bucket_qty))
 
         results.append(
             {
@@ -265,7 +315,8 @@ def aggregate_blizzard_auctions(
         populates item_latest.historical over the trailing 30-day Blizzard window
       - qty: total units listed
       - num_auctions: total auction lots
-      - depth_tiers: cheapest up to 6 ascending (unit_price, total_qty) tiers
+      - depth_tiers: cheapest up to 10 ascending (unit_price, total_qty) tiers
+        (rungs 1-3 exact, rungs >3 merged into 1% relative price buckets)
     """
     items, _ = _parse_blizzard_auctions(
         non_comm_auctions, comm_auctions, include_items=True, include_lots=False

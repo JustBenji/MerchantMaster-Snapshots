@@ -177,8 +177,8 @@ class TestBlizzardPoller(unittest.TestCase):
         self.assertEqual(agg[14047]["qty"], 100)
         self.assertEqual(agg[14047]["num_auctions"], 2)
 
-    def test_depth_tiers_merge_cap_6_and_extract_lots(self) -> None:
-        # 8 distinct unit prices; duplicate prices at tier 1 and tier 6 must merge before capping at 6
+    def test_depth_tiers_merge_cap_10_and_extract_lots(self) -> None:
+        # 12 distinct widely-spaced unit prices; duplicate prices at tier 1 and tier 10 must merge before capping at 10
         non_comm = [
             {"id": 101, "item": {"id": 13468}, "buyout": 500, "quantity": 5, "time_left": "LONG"},       # 100c x 5
             {"id": 102, "item": {"id": 13468}, "buyout": 200, "quantity": 2, "time_left": "VERY_LONG"},  # 100c x 2 -> merge 7
@@ -187,9 +187,14 @@ class TestBlizzardPoller(unittest.TestCase):
             {"id": 105, "item": {"id": 13468}, "buyout": 200, "quantity": 1, "time_left": "LONG"},       # 200c x 1
             {"id": 106, "item": {"id": 13468}, "buyout": 250, "quantity": 1, "time_left": "LONG"},       # 250c x 1
             {"id": 107, "item": {"id": 13468}, "buyout": 300, "quantity": 1, "time_left": "LONG"},       # 300c x 1 (tier 6)
-            {"id": 108, "item": {"id": 13468}, "buyout": 900, "quantity": 3, "time_left": "VERY_LONG"},  # 300c x 3 (merge tier 6 -> 4!)
-            {"id": 109, "item": {"id": 13468}, "buyout": 800, "quantity": 2, "time_left": "LONG"},       # 400c x 2 (tier 7 -> dropped)
-            {"id": 110, "item": {"id": 13468}, "buyout": 500, "quantity": 1, "time_left": "LONG"},       # 500c (tier 8 -> dropped)
+            {"id": 108, "item": {"id": 13468}, "buyout": 900, "quantity": 3, "time_left": "VERY_LONG"},  # 300c x 3 (merge tier 6 -> 4)
+            {"id": 109, "item": {"id": 13468}, "buyout": 800, "quantity": 2, "time_left": "LONG"},       # 400c x 2 (tier 7)
+            {"id": 110, "item": {"id": 13468}, "buyout": 500, "quantity": 1, "time_left": "LONG"},       # 500c x 1 (tier 8)
+            {"id": 112, "item": {"id": 13468}, "buyout": 600, "quantity": 1, "time_left": "LONG"},       # 600c x 1 (tier 9)
+            {"id": 113, "item": {"id": 13468}, "buyout": 700, "quantity": 1, "time_left": "LONG"},       # 700c x 1 (tier 10)
+            {"id": 114, "item": {"id": 13468}, "buyout": 1400, "quantity": 2, "time_left": "VERY_LONG"}, # 700c x 2 (merge tier 10 -> 3!)
+            {"id": 115, "item": {"id": 13468}, "buyout": 900, "quantity": 1, "time_left": "LONG"},       # 900c x 1 (tier 11 -> dropped)
+            {"id": 116, "item": {"id": 13468}, "buyout": 1100, "quantity": 1, "time_left": "LONG"},      # 1100c x 1 (tier 12 -> dropped)
             {"id": 111, "item": {"id": 13468}, "buyout": 0, "bid": 50, "quantity": 1, "time_left": "LONG"},  # bid-only skipped
         ]
         comm = [
@@ -200,9 +205,20 @@ class TestBlizzardPoller(unittest.TestCase):
         agg = {r["item_id"]: r for r in aggregate_blizzard_auctions(non_comm, comm)}
         self.assertEqual(
             agg[13468]["depth_tiers"],
-            [(100, 7), (120, 1), (150, 1), (200, 1), (250, 1), (300, 4)],
+            [
+                (100, 7),
+                (120, 1),
+                (150, 1),
+                (200, 1),
+                (250, 1),
+                (300, 4),
+                (400, 2),
+                (500, 1),
+                (600, 1),
+                (700, 3),
+            ],
         )
-        self.assertEqual(len(agg[13468]["depth_tiers"]), 6)
+        self.assertEqual(len(agg[13468]["depth_tiers"]), 10)
         self.assertEqual(agg[14047]["depth_tiers"], [(400, 25), (450, 5)])
 
         lots = extract_blizzard_lots(non_comm, comm)
@@ -212,7 +228,7 @@ class TestBlizzardPoller(unittest.TestCase):
         self.assertEqual(lot_by_id[201], (201, 14047, 400, 10, "LONG", 1))
         self.assertEqual(agg[13468]["is_commodity"], 0)
         self.assertEqual(agg[14047]["is_commodity"], 1)
-        self.assertEqual(len(lots), 13)
+        self.assertEqual(len(lots), 18)
 
     def test_poll_blizzard_force_bypasses_http_cache(self) -> None:
         lm_hdr = "Sat, 21 Nov 2026 23:00:00 GMT"
@@ -1742,8 +1758,8 @@ print("LUA51_VEL_OBS_OK")
                     [{"item_id": 13468, "min_buyout": 65000, "market_value": 66000, "qty": 6, "num_auctions": 2}],
                     tz=timezone.utc,
                 )
-                # 4 days ago (start_day + 3): two polls on same day -> later poll (closing) wins;
-                # item 14047 has min_buyout=0, market_value=550 -> falls back to market_value
+                # 4 days ago (start_day + 3): two polls in distinct hours -> daily median of market_value
+                # (73000 & 79000 -> 76000); item 14047 has min_buyout=0, market_value=550 -> 550
                 day_m4_early = (start_day + 3) * 86400 + 8 * 3600
                 day_m4_close = (start_day + 3) * 86400 + 21 * 3600
                 db.ingest_snapshot(
@@ -1837,14 +1853,16 @@ print("LUA51_VEL_OBS_OK")
                 # 14047 was only seen 4 days ago -> absent from hist24, present in hist7d!
                 self.assertNotIn(14047, chron["hist24"])
                 self.assertEqual(chron["hist7d"][14047][3], 550)
-                # 13468 hist7d (8 UTC days): idx 0 (7d ago)=65000, idx 1=None, idx 3 (4d ago)=78000, idx 6 (yesterday)=83000, idx 7 (today)=95000
+                # 13468 hist7d (8 UTC days, daily median of hourly market_value):
+                # idx 0 (7d ago)=66000, idx 1=None, idx 3 (4d ago)=median(73000,79000)=76000,
+                # idx 6 (yesterday, 1 hour latest=84000)=84000, idx 7 (today)=median(92000,96000)=94000
                 h7d_lotus = chron["hist7d"][13468]
                 self.assertEqual(len(h7d_lotus), 8)
-                self.assertEqual(h7d_lotus[0], 65000)
+                self.assertEqual(h7d_lotus[0], 66000)
                 self.assertIsNone(h7d_lotus[1])
-                self.assertEqual(h7d_lotus[3], 78000)
-                self.assertEqual(h7d_lotus[6], 83000)
-                self.assertEqual(h7d_lotus[7], 95000)
+                self.assertEqual(h7d_lotus[3], 76000)
+                self.assertEqual(h7d_lotus[6], 84000)
+                self.assertEqual(h7d_lotus[7], 94000)
 
                 # Full export + Lua 5.1 wire verification
                 res = export_snapshot_lua(
@@ -1926,11 +1944,11 @@ for rec in string.gmatch(byTag["Normal-Horde:HIST7D"], "[^;]+") do
     h7d[tonumber(id)] = toks
 end
 assert(decodeB32(h7d[13468][1]) == {start_day})
-assert(decodeB32(h7d[13468][2]) == 65000)
+assert(decodeB32(h7d[13468][2]) == 66000)
 assert(h7d[13468][3] == "")
-assert(decodeB32(h7d[13468][5]) == 78000)
-assert(decodeB32(h7d[13468][8]) == 83000)
-assert(decodeB32(h7d[13468][9]) == 95000)
+assert(decodeB32(h7d[13468][5]) == 76000)
+assert(decodeB32(h7d[13468][8]) == 84000)
+assert(decodeB32(h7d[13468][9]) == 94000)
 assert(decodeB32(h7d[14047][5]) == 550)
 print("LUA51_HIST_OK")
 """,

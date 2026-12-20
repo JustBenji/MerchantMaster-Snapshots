@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from .config import RETENTION_DAYS
 
-MAX_DEPTH_TIERS = 6
+MAX_DEPTH_TIERS = 10
 VELOCITY_MIN_DT_HOURS = 0.25
 VELOCITY_MAX_DT_HOURS = 6.0
 VELOCITY_WINDOW_DAYS = 7
@@ -825,7 +825,7 @@ class SnapshotDB:
         rows: Iterable[Dict[str, Any]],
         replace_economy: bool = False,
     ) -> int:
-        """Persist latest top-6 price-depth tiers per item for an economy."""
+        """Persist latest top-10 price-depth tiers per item for an economy."""
         snap_ts = int(snapshot_ts)
         depth_tuples: List[Tuple[str, int, int, str]] = []
         for r in rows:
@@ -1599,6 +1599,7 @@ class SnapshotDB:
                         vanished_get = vanished_by_item.get
                         partial_shrink_by_item: Dict[int, int] = {}
                         partial_get = partial_shrink_by_item.get
+                        partial_shrink_by_price: Dict[int, Dict[int, int]] = {}
                         short_expired_by_item: Dict[int, int] = {}
                         exp_get = short_expired_by_item.get
                         vanished_full_lots_by_item: Dict[int, List[Tuple[int, float]]] = {}
@@ -1648,6 +1649,11 @@ class SnapshotDB:
                             elif new_entry is not None and new_entry[2] < prev_qty:
                                 shrunk = prev_qty - new_entry[2]
                                 partial_shrink_by_item[iid] = partial_get(iid, 0) + shrunk
+                                ps_map = partial_shrink_by_price.get(iid)
+                                if ps_map is None:
+                                    partial_shrink_by_price[iid] = {up: shrunk}
+                                else:
+                                    ps_map[up] = ps_map.get(up, 0) + shrunk
                                 vanished_by_item[iid] = vanished_get(iid, 0) + shrunk
                                 if up > p_partial_max.get(iid, 0):
                                     p_partial_max[iid] = up
@@ -1716,6 +1722,57 @@ class SnapshotDB:
 
                         all_comm_iids.update(comm_iids)
 
+                        trailing_hr_med_by_item: Dict[int, float] = {}
+                        if vanished_iids:
+                            _c7, hist_cutoff = self._resolve_velocity_cutoff(
+                                economy_key=economy_key,
+                                ref_ts=eff_ts,
+                                window_days=VELOCITY_WINDOW_DAYS,
+                            )
+                            hist_cur = self.conn.cursor()
+                            hist_cur.row_factory = None
+                            hist_cur.execute(
+                                """
+                                SELECT item_id, weighted_sold, dt_hours
+                                FROM velocity_obs
+                                WHERE economy_key = ?
+                                  AND ts >= ?
+                                  AND ts < ?
+                                  AND weighted_sold > 0
+                                ORDER BY item_id ASC
+                                """,
+                                (economy_key, hist_cutoff, eff_ts),
+                            )
+                            rates_by_item: Dict[int, List[float]] = {}
+                            for h_iid, h_ws, h_dt in hist_cur:
+                                hi = int(h_iid)
+                                if hi in vanished_iids:
+                                    rate = float(h_ws) / max(0.25, float(h_dt or 1.0))
+                                    lst = rates_by_item.get(hi)
+                                    if lst is None:
+                                        rates_by_item[hi] = [rate]
+                                    else:
+                                        lst.append(rate)
+                            hist_cur.close()
+                            for hi, rates in rates_by_item.items():
+                                rates.sort()
+                                rn = len(rates)
+                                rmid = rn // 2
+                                trailing_hr_med_by_item[hi] = (
+                                    rates[rmid]
+                                    if (rn % 2 == 1)
+                                    else 0.5 * (rates[rmid - 1] + rates[rmid])
+                                )
+
+                        eff_burst_dt = max(
+                            1.0,
+                            float(
+                                half_dt_hours
+                                if half_dt_hours is not None
+                                else win_dt_hours
+                            ),
+                        )
+
                         obs_tuples: List[Tuple[Any, ...]] = []
                         item_flow_stats: Dict[int, Tuple[float, float]] = {}
                         for iid in sorted(vanished_by_item.keys()):
@@ -1734,11 +1791,14 @@ class SnapshotDB:
                             if iid in comm_iids:
                                 p_surv = surviving_untouched_min.get(iid)
                                 p_part = p_partial_max.get(iid, 0)
+                                item_partial_pq = partial_shrink_by_price.get(iid, {})
                                 outlier_cap = (
                                     max(p_part, prev_min * 3)
                                     if (p_surv is None and prev_min > 0)
                                     else None
                                 )
+                                partial_below_tiers: Dict[int, float] = {}
+                                same_surv_qty = 0.0
                                 front_tiers: Dict[int, float] = {}
                                 for lot_up, eff_qty in vanished_full_lots_by_item.get(
                                     iid, ()
@@ -1748,38 +1808,100 @@ class SnapshotDB:
                                     elif outlier_cap is not None and lot_up > outlier_cap:
                                         continue
                                     elif p_part > lot_up:
-                                        weighted_sold += eff_qty * 0.95
+                                        partial_below_tiers[lot_up] = (
+                                            partial_below_tiers.get(lot_up, 0.0)
+                                            + eff_qty
+                                        )
                                     elif p_surv is not None and lot_up == p_surv:
-                                        if p_part == lot_up:
-                                            weighted_sold += eff_qty * 0.85
-                                        elif new_min is not None and new_min < lot_up:
-                                            weighted_sold += eff_qty * 0.35
-                                        else:
-                                            weighted_sold += eff_qty * 0.65
+                                        same_surv_qty += eff_qty
                                     else:
                                         front_tiers[lot_up] = (
                                             front_tiers.get(lot_up, 0.0) + eff_qty
                                         )
 
-                                if front_tiers:
-                                    newly_posted_pref = _prefix_from_price_map(
+                                if same_surv_qty > 0.0 and p_surv is not None:
+                                    if (
+                                        p_part == p_surv
+                                        and item_partial_pq.get(p_surv, 0)
+                                        >= 0.15 * same_surv_qty
+                                    ):
+                                        weighted_sold += same_surv_qty * 0.85
+                                    elif new_min is not None and new_min < p_surv:
+                                        weighted_sold += same_surv_qty * 0.35
+                                    else:
+                                        weighted_sold += same_surv_qty * 0.65
+
+                                newly_posted_pref = (
+                                    _prefix_from_price_map(
                                         newly_posted_price_qty.get(iid, {})
                                     )
+                                    if (partial_below_tiers or front_tiers)
+                                    else None
+                                )
+                                used_undercut = 0.0
+
+                                if partial_below_tiers and newly_posted_pref is not None:
+                                    # Anti-wash partial-shrink guard: require shrunk qty
+                                    # strictly above the vanished tier >= 15% of total
+                                    # vanished qty below p_part, and subtract reposted
+                                    # qty at or below lot_up before crediting 0.95x.
+                                    total_below_qty = sum(partial_below_tiers.values())
+                                    for lot_up in sorted(partial_below_tiers.keys()):
+                                        v_qty = partial_below_tiers[lot_up]
+                                        shrunk_above = float(
+                                            sum(
+                                                sq
+                                                for sp, sq in item_partial_pq.items()
+                                                if sp > lot_up
+                                            )
+                                        )
+                                        if shrunk_above >= 0.15 * total_below_qty:
+                                            cum_repost = float(
+                                                _qty_at_or_below(
+                                                    newly_posted_pref, lot_up
+                                                )
+                                            )
+                                            avail_repost = max(
+                                                0.0, cum_repost - used_undercut
+                                            )
+                                            net_below = max(0.0, v_qty - avail_repost)
+                                            used_undercut += min(v_qty, avail_repost)
+                                            weighted_sold += net_below * 0.95
+
+                                if front_tiers and newly_posted_pref is not None:
                                     item_new_pq = new_all_price_qty.get(iid, {})
                                     p_keys = sorted(item_new_pq.keys())
-                                    if (
-                                        len(p_keys) >= 2
-                                        and new_tot >= 20
-                                        and item_new_pq[p_keys[0]]
-                                        <= min(2, new_tot // 50)
-                                        and p_keys[1]
-                                        >= int(ceil_fn(p_keys[0] * 1.15))
-                                    ):
-                                        eff_new_min: Optional[int] = p_keys[1]
-                                    else:
-                                        eff_new_min = new_min
+                                    eff_new_min: Optional[int] = new_min
+                                    if len(p_keys) >= 2 and new_tot > 2:
+                                        max_trim = min(
+                                            max(2, min(10, new_tot // 50)),
+                                            (new_tot - 1) // 5,
+                                        )
+                                        if max_trim >= 1:
+                                            c_q = 0
+                                            a_idx = 0
+                                            for k_i, pk in enumerate(p_keys):
+                                                rq = item_new_pq[pk]
+                                                if (
+                                                    c_q + rq <= max_trim
+                                                    and k_i + 1 < len(p_keys)
+                                                ):
+                                                    c_q += rq
+                                                    a_idx = k_i + 1
+                                                else:
+                                                    break
+                                            if a_idx > 0:
+                                                a_p = p_keys[a_idx]
+                                                t_i = 0
+                                                while (
+                                                    t_i < a_idx
+                                                    and a_p
+                                                    >= int(ceil_fn(p_keys[t_i] * 1.15))
+                                                ):
+                                                    t_i += 1
+                                                if t_i > 0:
+                                                    eff_new_min = p_keys[t_i]
 
-                                    used_undercut = 0.0
                                     for lot_up in sorted(front_tiers.keys()):
                                         v_qty = front_tiers[lot_up]
                                         cap_price = (
@@ -1874,6 +1996,11 @@ class SnapshotDB:
                                     )
 
                             weighted_sold = min(float(raw_vanished), weighted_sold)
+                            trailing_med = trailing_hr_med_by_item.get(iid, 0.0)
+                            if trailing_med > 0.0:
+                                burst_cap = max(5.0, 3.0 * trailing_med) * eff_burst_dt
+                                if weighted_sold > burst_cap:
+                                    weighted_sold = burst_cap
                             item_flow_stats[iid] = (
                                 weighted_sold,
                                 max(0.0, float(raw_vanished) - weighted_sold),
@@ -2862,9 +2989,10 @@ class SnapshotDB:
           the latest non-zero price (min_buyout if >0 else market_value) per
           (item_id, epoch_hour).
         - hist7d: exact last 8 UTC calendar days [cur_day - 7 .. cur_day] (full
-          7 completed prior UTC days for dOff=1..7 backfill plus today), picking
-          the daily closing/latest non-zero price (min_buyout if >0 else
-          market_value) per (item_id, epoch_day).
+          7 completed prior UTC days for dOff=1..7 backfill plus today), computed
+          as the daily median of hourly market_value (falling back to min_buyout
+          when market_value is 0, and excluding qty == 1 hours whenever >= 6
+          multi-unit hours exist for that UTC day) to prevent 23:02 UTC close marking.
         """
         ref_ts = int(now_ts) if now_ts is not None else int(time.time())
         cur_hour = int(ref_ts // 3600)
@@ -2924,7 +3052,7 @@ class SnapshotDB:
             """
             SELECT
                 item_id,
-                CAST(ts / 86400 AS INTEGER) AS epoch_day,
+                CAST(ts / 3600 AS INTEGER) AS epoch_hour,
                 MAX(ts) AS max_ts,
                 min_buyout,
                 market_value,
@@ -2935,27 +3063,62 @@ class SnapshotDB:
               AND ts >= ?
               AND ts <= ?
               AND (min_buyout > 0 OR market_value > 0)
-            GROUP BY item_id, epoch_day
-            ORDER BY item_id ASC, epoch_day ASC
+            GROUP BY item_id, epoch_hour
+            ORDER BY item_id ASC, epoch_hour ASC
             """,
             (economy_key, cutoff_7d, ref_ts),
         )
-        for item_id, epoch_day, _max_ts, min_b, mkt_v, qty_v in cur:
-            idx = int(epoch_day) - start_day
-            if 0 <= idx < hist7d_days:
-                price = int(min_b) if int(min_b) > 0 else int(mkt_v)
-                if price > 0:
-                    iid = int(item_id)
-                    slots = hist7d.get(iid)
-                    if slots is None:
-                        slots = [None] * hist7d_days
-                        hist7d[iid] = slots
-                    slots[idx] = price
-                    q_slots = qty7d.get(iid)
-                    if q_slots is None:
-                        q_slots = [None] * hist7d_days
-                        qty7d[iid] = q_slots
-                    q_slots[idx] = max(0, int(qty_v))
+
+        cur_iid: Optional[int] = None
+        cur_day_key: Optional[int] = None
+        day_samples: List[Tuple[int, int]] = []
+
+        def _int_median(vals: List[int]) -> int:
+            vals.sort()
+            n = len(vals)
+            mid = n // 2
+            if n % 2 == 1:
+                return vals[mid]
+            return int(round((vals[mid - 1] + vals[mid]) / 2.0))
+
+        def _flush_day() -> None:
+            if cur_iid is None or cur_day_key is None or not day_samples:
+                return
+            idx = cur_day_key - start_day
+            if not (0 <= idx < hist7d_days):
+                return
+            multi = [s for s in day_samples if s[1] >= 2]
+            chosen = multi if len(multi) >= 6 else day_samples
+            med_price = _int_median([p for p, _ in chosen])
+            if med_price <= 0:
+                return
+            med_qty = max(0, _int_median([q for _, q in chosen]))
+            slots = hist7d.get(cur_iid)
+            if slots is None:
+                slots = [None] * hist7d_days
+                hist7d[cur_iid] = slots
+            slots[idx] = med_price
+            q_slots = qty7d.get(cur_iid)
+            if q_slots is None:
+                q_slots = [None] * hist7d_days
+                qty7d[cur_iid] = q_slots
+            q_slots[idx] = med_qty
+
+        for item_id, epoch_hour, _max_ts, min_b, mkt_v, qty_v in cur:
+            eh = int(epoch_hour)
+            ed = eh // 24
+            iid = int(item_id)
+            if iid != cur_iid or ed != cur_day_key:
+                _flush_day()
+                cur_iid = iid
+                cur_day_key = ed
+                day_samples = []
+            mkt_i = int(mkt_v)
+            min_i = int(min_b)
+            price = mkt_i if mkt_i > 0 else min_i
+            if price > 0:
+                day_samples.append((price, max(0, int(qty_v))))
+        _flush_day()
 
         cur.close()
         return {
